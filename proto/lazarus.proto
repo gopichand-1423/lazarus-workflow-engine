@@ -1,0 +1,120 @@
+syntax = "proto3";
+
+package lazarus.v1;
+
+option java_package = "dev.lazarus.api";
+option java_multiple_files = true;
+option java_outer_classname = "LazarusProto";
+
+// An Event is one entry of a workflow's event-sourced history. The typed
+// header is for inspection; `json` carries the complete event (all
+// attributes) in the same encoding the history store persists, which is
+// what a worker feeds back into replay.
+message Event {
+  int64 event_id = 1;
+  string type = 2;
+  bytes json = 3;
+}
+
+message Empty {}
+
+// ---------------------------------------------------------------- Frontend
+
+// Frontend is the client-facing API.
+service Frontend {
+  // StartWorkflow creates a workflow. Fails with ALREADY_EXISTS if the id is taken.
+  rpc StartWorkflow(StartWorkflowRequest) returns (StartWorkflowResponse);
+  rpc DescribeWorkflow(DescribeWorkflowRequest) returns (DescribeWorkflowResponse);
+  rpc GetHistory(GetHistoryRequest) returns (GetHistoryResponse);
+}
+
+message StartWorkflowRequest {
+  string workflow_id = 1;
+  string workflow_type = 2;
+  bytes input = 3;
+}
+message StartWorkflowResponse {}
+
+message DescribeWorkflowRequest { string workflow_id = 1; }
+
+enum WorkflowStatus {
+  WORKFLOW_STATUS_UNSPECIFIED = 0;
+  WORKFLOW_STATUS_RUNNING = 1;
+  WORKFLOW_STATUS_COMPLETED = 2;
+  WORKFLOW_STATUS_FAILED = 3;
+}
+
+message DescribeWorkflowResponse {
+  WorkflowStatus status = 1;
+  bytes result = 2;        // set when COMPLETED
+  string failure = 3;      // set when FAILED
+  int64 history_length = 4;
+}
+
+message GetHistoryRequest { string workflow_id = 1; }
+message GetHistoryResponse { repeated Event events = 1; }
+
+// ------------------------------------------------------------------ Worker
+
+// WorkerService is what worker processes talk to. Polls are long polls:
+// they return has_task=false after a short server-side wait.
+service WorkerService {
+  // A workflow task hands the worker a workflow's full history; the worker
+  // replays it locally and answers with the new events it decided on.
+  rpc PollWorkflowTask(PollRequest) returns (WorkflowTask);
+  rpc RespondWorkflowTask(RespondWorkflowTaskRequest) returns (Empty);
+
+  rpc PollActivityTask(PollRequest) returns (ActivityTask);
+  rpc RespondActivityCompleted(RespondActivityCompletedRequest) returns (Empty);
+  rpc RespondActivityFailed(RespondActivityFailedRequest) returns (Empty);
+  rpc RecordActivityHeartbeat(HeartbeatRequest) returns (Empty);
+}
+
+message PollRequest { string worker_id = 1; }
+
+message WorkflowTask {
+  bool has_task = 1;
+  string token = 2;
+  string workflow_id = 3;
+  string workflow_type = 4;
+  bytes input = 5;
+  repeated Event history = 6;
+}
+
+message RespondWorkflowTaskRequest {
+  string token = 1;
+  string workflow_id = 2;
+  // The history length the worker replayed. The server only accepts the
+  // new events if history is still exactly this long (optimistic
+  // concurrency): otherwise a completion arrived meanwhile and the worker
+  // must replay again.
+  int64 expected_version = 3;
+  repeated Event new_events = 4;
+}
+
+message ActivityTask {
+  bool has_task = 1;
+  string token = 2;
+  string workflow_id = 3;
+  int64 scheduled_event_id = 4;
+  string activity_type = 5;
+  bytes input = 6;
+  int32 attempt = 7;
+  int32 max_attempts = 8;
+}
+
+message RespondActivityCompletedRequest {
+  string token = 1;
+  string workflow_id = 2;
+  int64 scheduled_event_id = 3;
+  bytes result = 4;
+}
+
+message RespondActivityFailedRequest {
+  string token = 1;
+  string workflow_id = 2;
+  int64 scheduled_event_id = 3;
+  string error = 4;
+}
+
+message HeartbeatRequest { string token = 1; }

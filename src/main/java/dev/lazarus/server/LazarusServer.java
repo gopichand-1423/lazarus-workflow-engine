@@ -1,0 +1,554 @@
+package dev.lazarus.server;
+
+import com.google.protobuf.ByteString;
+import dev.lazarus.activity.ActivityWorker;
+import dev.lazarus.activity.TaskPayload;
+import dev.lazarus.api.ActivityTask;
+import dev.lazarus.api.DescribeWorkflowRequest;
+import dev.lazarus.api.DescribeWorkflowResponse;
+import dev.lazarus.api.Empty;
+import dev.lazarus.api.FrontendGrpc;
+import dev.lazarus.api.GetHistoryRequest;
+import dev.lazarus.api.GetHistoryResponse;
+import dev.lazarus.api.HeartbeatRequest;
+import dev.lazarus.api.PollRequest;
+import dev.lazarus.api.RespondActivityCompletedRequest;
+import dev.lazarus.api.RespondActivityFailedRequest;
+import dev.lazarus.api.RespondWorkflowTaskRequest;
+import dev.lazarus.api.StartWorkflowRequest;
+import dev.lazarus.api.StartWorkflowResponse;
+import dev.lazarus.api.WorkerServiceGrpc;
+import dev.lazarus.api.WorkflowStatus;
+import dev.lazarus.api.WorkflowTask;
+import dev.lazarus.clock.Clock;
+import dev.lazarus.clock.RealClock;
+import dev.lazarus.engine.Execution;
+import dev.lazarus.history.Event;
+import dev.lazarus.history.EventCodec;
+import dev.lazarus.history.EventType;
+import dev.lazarus.network.LeaseExpiredException;
+import dev.lazarus.network.MemoryQueue;
+import dev.lazarus.network.Task;
+import dev.lazarus.network.TaskQueue;
+import dev.lazarus.storage.Store;
+import dev.lazarus.storage.StoreException;
+import io.grpc.BindableService;
+import io.grpc.Context;
+import io.grpc.ServerBuilder;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * The Lazarus service: the client-facing Frontend and the worker-facing
+ * WorkerService, backed by a {@link Store} (history plus fencing) and a
+ * {@link TaskQueue} (leased task delivery).
+ *
+ * <p>The server never runs workflow code. Workers poll for a workflow task,
+ * receive the workflow's history, replay it locally with the engine, and answer
+ * with the new events they decided on; the server validates those against the
+ * history version and persists them under its fencing token. Activity results
+ * and timer fires are recorded by the server as plain history events, after
+ * which a new workflow task is queued and the worker's replay delivers them in
+ * recorded order.
+ */
+public final class LazarusServer implements AutoCloseable {
+  static final String WORKFLOW_QUEUE = "workflow-tasks";
+  static final String ACTIVITY_QUEUE = "activities";
+
+  /** Configuration; defaults are sensible for local use. */
+  public static final class Options {
+    public Store store;
+    public int shard;
+    public String owner = "lazarus-server";
+    public Clock clock = new RealClock();
+    public TaskQueue queue;
+    public Duration workflowTaskLease = Duration.ofSeconds(10);
+    public Duration activityLease = Duration.ofSeconds(30);
+    public int defaultMaxAttempts = 3;
+    public Duration retryBackoff = Duration.ofSeconds(1);
+    public Duration pollWait = Duration.ofSeconds(1);
+    public Duration timerPoll = Duration.ofMillis(50);
+    public Duration sweepEvery = Duration.ofSeconds(5);
+    public Consumer<String> log = s -> {};
+  }
+
+  private final Options o;
+  private final long fence;
+  private final TaskQueue queue;
+  private final AtomicBoolean stale = new AtomicBoolean();
+  private final AtomicBoolean closed = new AtomicBoolean();
+  private final Map<String, Integer> attempts = new ConcurrentHashMap<>();
+  private final Thread background;
+
+  /**
+   * Takes the shard (a new, higher fencing token: any previous owner becomes a
+   * zombie) and re-queues all work the shard owns.
+   */
+  public LazarusServer(Options o) {
+    if (o.store == null) throw new IllegalArgumentException("Options.store is required");
+    this.o = o;
+    this.queue = o.queue != null ? o.queue : new MemoryQueue(o.clock);
+    this.fence = o.store.acquireFence(o.shard, o.owner);
+    o.log.accept("acquired shard " + o.shard + " with fencing token " + fence);
+    recover();
+    this.background = Thread.ofPlatform().daemon().name("lazarus-background").unstarted(this::backgroundLoop);
+    this.background.start();
+  }
+
+  /** The fencing token this server holds. */
+  public long fence() { return fence; }
+
+  /** Adds both services to a gRPC server builder. */
+  public void register(ServerBuilder<?> b) {
+    b.addService(frontend());
+    b.addService(workerService());
+  }
+
+  public BindableService frontend() { return new Frontend(); }
+
+  public BindableService workerService() { return new Worker(); }
+
+  @Override public void close() {
+    closed.set(true);
+    background.interrupt();
+  }
+
+  // ---------------------------------------------------------- plumbing
+
+  private Instant now() { return o.clock.now(); }
+
+  private void append(String wfId, long version, List<Event> events) {
+    try {
+      o.store.appendEvents(o.shard, fence, wfId, version, events);
+    } catch (StoreException.StaleFence e) {
+      if (stale.compareAndSet(false, true)) {
+        o.log.accept("fencing token " + fence + " was rejected: another server owns shard " + o.shard
+            + "; this server is now a zombie and will refuse work");
+      }
+      throw e;
+    }
+  }
+
+  private void guard() {
+    if (stale.get()) throw Status.FAILED_PRECONDITION.withDescription("this server no longer owns the shard").asRuntimeException();
+  }
+
+  private static StatusRuntimeException toStatus(StoreException e) {
+    if (e instanceof StoreException.StaleFence) return Status.FAILED_PRECONDITION.withDescription("this server no longer owns the shard").asRuntimeException();
+    if (e instanceof StoreException.VersionConflict) return Status.ABORTED.withDescription("history changed concurrently; replay again").asRuntimeException();
+    if (e instanceof StoreException.NotFound) return Status.NOT_FOUND.withDescription("workflow not found").asRuntimeException();
+    if (e instanceof StoreException.WorkflowClosed) return Status.FAILED_PRECONDITION.withDescription("workflow already closed").asRuntimeException();
+    if (e instanceof StoreException.InvalidEvents) return Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException();
+    return Status.UNAVAILABLE.withDescription(e.getMessage()).asRuntimeException();
+  }
+
+  /** Runs a unary handler, mapping every failure to the right gRPC status. */
+  private static <T> void reply(StreamObserver<T> out, Supplier<T> work) {
+    try {
+      T value = work.get();
+      out.onNext(value);
+      out.onCompleted();
+    } catch (StatusRuntimeException e) {
+      out.onError(e);
+    } catch (StoreException e) {
+      out.onError(toStatus(e));
+    } catch (RuntimeException e) {
+      out.onError(Status.INTERNAL.withDescription(e.toString()).asRuntimeException());
+    }
+  }
+
+  private static boolean terminal(List<Event> h) { return !h.isEmpty() && h.get(h.size() - 1).type().isTerminal(); }
+
+  private static dev.lazarus.api.Event toPb(Event ev) {
+    return dev.lazarus.api.Event.newBuilder().setEventId(ev.eventId()).setType(ev.type().name())
+        .setJson(ByteString.copyFromUtf8(EventCodec.toJson(ev))).build();
+  }
+
+  private static Set<Long> resolved(List<Event> h) {
+    Set<Long> out = new HashSet<>();
+    for (Event e : h) {
+      if (e.type() == EventType.ACTIVITY_COMPLETED) out.add(e.activityCompleted().scheduledEventId());
+      if (e.type() == EventType.ACTIVITY_FAILED) out.add(e.activityFailed().scheduledEventId());
+    }
+    return out;
+  }
+
+  private void enqueueWorkflowTask(String wfId) { queue.enqueue(WORKFLOW_QUEUE, wfId, wfId.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+
+  private void enqueueActivity(String wfId, Event scheduled) {
+    Event.ActivityScheduled a = scheduled.activityScheduled();
+    queue.enqueue(ACTIVITY_QUEUE, wfId, new TaskPayload(wfId, scheduled.eventId(), a.activityType(), a.input(), a.maxAttempts()).encode());
+  }
+
+  /**
+   * After a restart or failover the in-memory queues are empty, but history
+   * says exactly what is still outstanding: re-queue it all.
+   */
+  private void recover() {
+    List<String> ids = o.store.listOpenWorkflowIds(o.shard);
+    for (String id : ids) {
+      List<Event> h = o.store.getHistory(id);
+      enqueueWorkflowTask(id);
+      Set<Long> done = resolved(h);
+      for (Event e : h) if (e.type() == EventType.ACTIVITY_SCHEDULED && !done.contains(e.eventId())) enqueueActivity(id, e);
+    }
+    o.log.accept("recovered " + ids.size() + " open workflow(s)");
+  }
+
+  /** Safety net for a publish lost between "persisted" and "enqueued". */
+  private void sweepOrphans() {
+    for (String id : o.store.listOpenWorkflowIds(o.shard)) {
+      List<Event> h;
+      try {
+        h = o.store.getHistory(id);
+      } catch (StoreException e) {
+        continue;
+      }
+      Set<Long> done = resolved(h);
+      for (Event e : h) if (e.type() == EventType.ACTIVITY_SCHEDULED && !done.contains(e.eventId())) enqueueActivity(id, e);
+    }
+  }
+
+  /**
+   * The durable timer service. It owns no state: timers are TimerStarted
+   * events in history, so a restart loses nothing.
+   */
+  private void fireDueTimers() {
+    Instant now = now();
+    for (String id : o.store.listOpenWorkflowIds(o.shard)) {
+      List<Event> h;
+      try {
+        h = o.store.getHistory(id);
+      } catch (StoreException e) {
+        continue;
+      }
+      Set<Long> ended = new HashSet<>();
+      for (Event e : h) {
+        if (e.type() == EventType.TIMER_FIRED) ended.add(e.timerFired().startedEventId());
+        if (e.type() == EventType.TIMER_CANCELLED) ended.add(e.timerCancelled().startedEventId());
+      }
+      for (Event e : h) {
+        if (e.type() != EventType.TIMER_STARTED || ended.contains(e.eventId()) || e.timerStarted().fireTime().isAfter(now)) continue;
+        try {
+          append(id, h.size(), List.of(Event.timerFired(h.size() + 1L, now, new Event.TimerFired(e.eventId()))));
+          enqueueWorkflowTask(id);
+        } catch (StoreException ignored) {
+          // lost a race or a transient fault: revisited on the next scan
+        }
+        break; // history changed; revisit this workflow on the next scan
+      }
+    }
+  }
+
+  private void backgroundLoop() {
+    long lastSweep = System.nanoTime();
+    while (!closed.get()) {
+      try {
+        Thread.sleep(o.timerPoll.toMillis());
+        if (stale.get()) continue;
+        fireDueTimers();
+        if (System.nanoTime() - lastSweep >= o.sweepEvery.toNanos()) {
+          sweepOrphans();
+          lastSweep = System.nanoTime();
+        }
+      } catch (InterruptedException e) {
+        return;
+      } catch (RuntimeException e) {
+        // a transient store failure must not kill the timer service; it retries next tick
+      }
+    }
+  }
+
+  private enum Outcome { RETRY, PERSISTED, RESOLVED }
+
+  /**
+   * Appends an activity's completion or terminal failure. Idempotent: a
+   * duplicate delivery, a late result for a finished workflow, or an earlier
+   * append whose ack was lost all come back RESOLVED instead of a second event.
+   */
+  private Outcome recordActivityOutcome(String wfId, long scheduledId, byte[] result, String failure) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+      List<Event> h;
+      try {
+        h = o.store.getHistory(wfId);
+      } catch (StoreException.NotFound e) {
+        return Outcome.RESOLVED;
+      } catch (StoreException e) {
+        continue;
+      }
+      if (terminal(h) || resolved(h).contains(scheduledId)) return Outcome.RESOLVED;
+      long id = h.size() + 1L;
+      Event ev = failure != null
+          ? Event.activityFailed(id, now(), new Event.ActivityFailed(scheduledId, failure))
+          : Event.activityCompleted(id, now(), new Event.ActivityCompleted(scheduledId, result));
+      try {
+        append(wfId, h.size(), List.of(ev));
+        return Outcome.PERSISTED;
+      } catch (StoreException.StaleFence e) {
+        return Outcome.RETRY;
+      } catch (StoreException e) {
+        // Version conflict or an ambiguous failure: loop. The next iteration re-reads history and,
+        // if our append actually landed, reports RESOLVED.
+      }
+    }
+    return Outcome.RETRY;
+  }
+
+  /** Long-polls a queue: the next task, or empty once pollWait elapses with nothing available. */
+  private Optional<Task> poll(String queueName, Duration lease) {
+    long deadline = System.nanoTime() + o.pollWait.toNanos();
+    while (true) {
+      guard();
+      Optional<Task> t = queue.poll(queueName, lease);
+      if (t.isPresent()) return t;
+      if (System.nanoTime() >= deadline || Context.current().isCancelled()) return Optional.empty();
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return Optional.empty();
+      }
+    }
+  }
+
+  private void ack(String q, String token) {
+    try { queue.ack(q, token); } catch (LeaseExpiredException ignored) { /* lapsed: redelivery is harmless */ }
+  }
+
+  private void nack(String q, String token) {
+    try { queue.nack(q, token); } catch (LeaseExpiredException ignored) { /* lapsed */ }
+  }
+
+  // ------------------------------------------------------------ Frontend
+
+  private final class Frontend extends FrontendGrpc.FrontendImplBase {
+    @Override public void startWorkflow(StartWorkflowRequest req, StreamObserver<StartWorkflowResponse> out) {
+      reply(out, () -> {
+        guard();
+        if (req.getWorkflowId().isEmpty() || req.getWorkflowType().isEmpty()) {
+          throw Status.INVALID_ARGUMENT.withDescription("workflow_id and workflow_type are required").asRuntimeException();
+        }
+        Event start = Execution.startedEvent(req.getWorkflowId(), req.getWorkflowType(), req.getInput().toByteArray(), now());
+        try {
+          append(req.getWorkflowId(), 0, List.of(start));
+        } catch (StoreException.VersionConflict e) {
+          throw Status.ALREADY_EXISTS.withDescription("workflow already exists").asRuntimeException();
+        } catch (StoreException.Unavailable e) {
+          // The start may have committed with its ack lost: if history exists, it did.
+          try {
+            if (o.store.getHistory(req.getWorkflowId()).isEmpty()) throw e;
+          } catch (StoreException again) {
+            throw e;
+          }
+        }
+        enqueueWorkflowTask(req.getWorkflowId());
+        return StartWorkflowResponse.getDefaultInstance();
+      });
+    }
+
+    @Override public void describeWorkflow(DescribeWorkflowRequest req, StreamObserver<DescribeWorkflowResponse> out) {
+      reply(out, () -> {
+        List<Event> h = o.store.getHistory(req.getWorkflowId());
+        DescribeWorkflowResponse.Builder b = DescribeWorkflowResponse.newBuilder()
+            .setStatus(WorkflowStatus.WORKFLOW_STATUS_RUNNING).setHistoryLength(h.size());
+        Event last = h.get(h.size() - 1);
+        if (last.type() == EventType.WORKFLOW_COMPLETED) {
+          b.setStatus(WorkflowStatus.WORKFLOW_STATUS_COMPLETED);
+          if (last.workflowCompleted().result() != null) b.setResult(ByteString.copyFrom(last.workflowCompleted().result()));
+        } else if (last.type() == EventType.WORKFLOW_FAILED) {
+          b.setStatus(WorkflowStatus.WORKFLOW_STATUS_FAILED).setFailure(last.workflowFailed().error());
+        }
+        return b.build();
+      });
+    }
+
+    @Override public void getHistory(GetHistoryRequest req, StreamObserver<GetHistoryResponse> out) {
+      reply(out, () -> {
+        GetHistoryResponse.Builder b = GetHistoryResponse.newBuilder();
+        for (Event e : o.store.getHistory(req.getWorkflowId())) b.addEvents(toPb(e));
+        return b.build();
+      });
+    }
+  }
+
+  // ------------------------------------------------------------- Worker
+
+  private final class Worker extends WorkerServiceGrpc.WorkerServiceImplBase {
+    @Override public void pollWorkflowTask(PollRequest req, StreamObserver<WorkflowTask> out) {
+      reply(out, () -> {
+        while (true) {
+          Optional<Task> polled = poll(WORKFLOW_QUEUE, o.workflowTaskLease);
+          if (polled.isEmpty()) return WorkflowTask.newBuilder().setHasTask(false).build();
+          Task t = polled.get();
+          List<Event> h;
+          try {
+            h = o.store.getHistory(t.workflowId());
+          } catch (StoreException.NotFound e) {
+            ack(WORKFLOW_QUEUE, t.token());
+            continue;
+          } catch (StoreException e) {
+            nack(WORKFLOW_QUEUE, t.token());
+            throw e;
+          }
+          if (terminal(h)) {
+            ack(WORKFLOW_QUEUE, t.token()); // nothing left to decide
+            continue;
+          }
+          Event.WorkflowStarted s = h.get(0).workflowStarted();
+          WorkflowTask.Builder b = WorkflowTask.newBuilder().setHasTask(true).setToken(t.token())
+              .setWorkflowId(t.workflowId()).setWorkflowType(s.workflowType());
+          if (s.input() != null) b.setInput(ByteString.copyFrom(s.input()));
+          for (Event e : h) b.addHistory(toPb(e));
+          return b.build();
+        }
+      });
+    }
+
+    @Override public void respondWorkflowTask(RespondWorkflowTaskRequest req, StreamObserver<Empty> out) {
+      reply(out, () -> {
+        guard();
+        List<Event> events = new ArrayList<>();
+        for (dev.lazarus.api.Event pe : req.getNewEventsList()) {
+          try {
+            events.add(EventCodec.fromJson(pe.getJson().toByteArray()));
+          } catch (IllegalArgumentException e) {
+            throw Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException();
+          }
+        }
+        try {
+          try {
+            append(req.getWorkflowId(), req.getExpectedVersion(), events);
+          } catch (StoreException.Unavailable e) {
+            // Ambiguous: the write may have committed. If history now ends with exactly our events, it did.
+            boolean landed = false;
+            if (!events.isEmpty()) {
+              try {
+                List<Event> h = o.store.getHistory(req.getWorkflowId());
+                landed = h.size() == req.getExpectedVersion() + events.size()
+                    && h.get(h.size() - 1).eventId() == events.get(events.size() - 1).eventId();
+              } catch (StoreException ignored) {
+                // still unknown: report the original failure
+              }
+            }
+            if (!landed) throw e;
+          }
+        } catch (StoreException.VersionConflict e) {
+          nack(WORKFLOW_QUEUE, req.getToken()); // history moved on: redeliver so a fresh replay sees it
+          throw e;
+        }
+        ack(WORKFLOW_QUEUE, req.getToken());
+        for (Event ev : events) if (ev.type() == EventType.ACTIVITY_SCHEDULED) enqueueActivity(req.getWorkflowId(), ev);
+        return Empty.getDefaultInstance();
+      });
+    }
+
+    @Override public void pollActivityTask(PollRequest req, StreamObserver<ActivityTask> out) {
+      reply(out, () -> {
+        while (true) {
+          Optional<Task> polled = poll(ACTIVITY_QUEUE, o.activityLease);
+          if (polled.isEmpty()) return ActivityTask.newBuilder().setHasTask(false).build();
+          Task t = polled.get();
+          TaskPayload p;
+          try {
+            p = TaskPayload.decode(t.payload());
+          } catch (IllegalArgumentException e) {
+            ack(ACTIVITY_QUEUE, t.token()); // undecodable: unrecoverable
+            continue;
+          }
+          List<Event> h;
+          try {
+            h = o.store.getHistory(p.workflowId());
+          } catch (StoreException.NotFound e) {
+            ack(ACTIVITY_QUEUE, t.token());
+            continue;
+          } catch (StoreException e) {
+            nack(ACTIVITY_QUEUE, t.token());
+            throw e;
+          }
+          if (terminal(h) || resolved(h).contains(p.scheduledEventId())) {
+            ack(ACTIVITY_QUEUE, t.token()); // late or duplicate delivery
+            continue;
+          }
+          int limit = p.maxAttempts() > 0 ? p.maxAttempts() : o.defaultMaxAttempts;
+          if (t.deliveryCount() > limit) {
+            // Poison pill: delivered more often than allowed (workers keep dying on it).
+            Outcome oc = recordActivityOutcome(p.workflowId(), p.scheduledEventId(), null, ActivityWorker.EXHAUSTED_MESSAGE);
+            if (oc != Outcome.RETRY) {
+              ack(ACTIVITY_QUEUE, t.token());
+              if (oc == Outcome.PERSISTED) enqueueWorkflowTask(p.workflowId());
+            }
+            continue;
+          }
+          ActivityTask.Builder b = ActivityTask.newBuilder().setHasTask(true).setToken(t.token()).setWorkflowId(p.workflowId())
+              .setScheduledEventId(p.scheduledEventId()).setActivityType(p.activityType())
+              .setAttempt(t.deliveryCount()).setMaxAttempts(limit);
+          if (p.input() != null) b.setInput(ByteString.copyFrom(p.input()));
+          return b.build();
+        }
+      });
+    }
+
+    @Override public void respondActivityCompleted(RespondActivityCompletedRequest req, StreamObserver<Empty> out) {
+      reply(out, () -> {
+        guard();
+        Outcome oc = recordActivityOutcome(req.getWorkflowId(), req.getScheduledEventId(), req.getResult().toByteArray(), null);
+        if (oc == Outcome.RETRY) throw Status.UNAVAILABLE.withDescription("could not record the activity outcome").asRuntimeException();
+        ack(ACTIVITY_QUEUE, req.getToken());
+        if (oc == Outcome.PERSISTED) enqueueWorkflowTask(req.getWorkflowId());
+        return Empty.getDefaultInstance();
+      });
+    }
+
+    @Override public void respondActivityFailed(RespondActivityFailedRequest req, StreamObserver<Empty> out) {
+      reply(out, () -> {
+        guard();
+        List<Event> h = o.store.getHistory(req.getWorkflowId());
+        int limit = o.defaultMaxAttempts;
+        for (Event e : h) {
+          if (e.type() == EventType.ACTIVITY_SCHEDULED && e.eventId() == req.getScheduledEventId() && e.activityScheduled().maxAttempts() > 0) {
+            limit = e.activityScheduled().maxAttempts();
+          }
+        }
+        int n = attempts.merge(req.getWorkflowId() + ":" + req.getScheduledEventId(), 1, Integer::sum);
+        if (n < limit) {
+          Duration backoff = o.retryBackoff.multipliedBy(1L << Math.min(n - 1, 6));
+          try {
+            queue.nackAfter(ACTIVITY_QUEUE, req.getToken(), backoff);
+          } catch (LeaseExpiredException e) {
+            throw Status.NOT_FOUND.withDescription("lease expired").asRuntimeException();
+          }
+          return Empty.getDefaultInstance();
+        }
+        Outcome oc = recordActivityOutcome(req.getWorkflowId(), req.getScheduledEventId(), null, req.getError());
+        if (oc == Outcome.RETRY) throw Status.UNAVAILABLE.withDescription("could not record the activity outcome").asRuntimeException();
+        ack(ACTIVITY_QUEUE, req.getToken());
+        if (oc == Outcome.PERSISTED) enqueueWorkflowTask(req.getWorkflowId());
+        return Empty.getDefaultInstance();
+      });
+    }
+
+    @Override public void recordActivityHeartbeat(HeartbeatRequest req, StreamObserver<Empty> out) {
+      reply(out, () -> {
+        try {
+          queue.heartbeat(ACTIVITY_QUEUE, req.getToken(), o.activityLease);
+        } catch (LeaseExpiredException e) {
+          throw Status.NOT_FOUND.withDescription("lease expired or unknown token").asRuntimeException();
+        }
+        return Empty.getDefaultInstance();
+      });
+    }
+  }
+}
