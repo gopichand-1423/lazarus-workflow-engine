@@ -1,0 +1,80 @@
+# Lazarus
+
+A small Temporal-style durable workflow engine in Java 21. Workflows are plain code; they survive
+server crashes and resume from their recorded history.
+
+- **Deterministic replay** of workflow code, with non-determinism detection.
+- **Effectively-once activities** over at-least-once delivery: leases, heartbeats, idempotency keys.
+- **Fencing tokens** so that a server which has been taken over cannot write any more.
+- **Deterministic simulation testing**: one seed drives the faults and a virtual clock, so a failing run
+  can be replayed exactly.
+
+## Quick start (Ubuntu 24.04)
+
+```sh
+sh scripts/setup-dev-env.sh      # as root: JDK 21, JUnit, gRPC, PostgreSQL 16, protoc plugin
+make demo                        # a server dies mid-flight and a second one takes over
+```
+
+The demo runs in one process with an in-memory store. It shows activity bodies running more often than
+their effects are applied: **an activity can run more than once**. Pass the activity context's
+`idempotencyKey()` to whatever performs the side effect.
+
+## Running a server
+
+```sh
+pg_ctlcluster 16 main start
+make server ARGS="--port=7233 --migrate --pg-url='jdbc:postgresql://127.0.0.1:5432/lazarus?user=lazarus&password=lazarus'"
+```
+
+`--migrate` creates the tables if they are missing; it does not upgrade an existing schema. Starting
+a second server on the same database takes over from the first. Workers must then reach the new one,
+which this repository does not automate (no load balancer or discovery).
+
+## Writing a workflow
+
+```java
+WorkflowFn order = (ctx, input) -> {
+  byte[] charge = ctx.executeActivity("Charge", input).get(ctx);
+  ctx.newTimer(Duration.ofHours(1)).get(ctx);   // survives restarts
+  return ctx.executeActivity("Ship", charge).get(ctx);
+};
+```
+
+Workflow code must be deterministic: no wall clock, randomness, I/O or threads of its own. Put those
+in activities. See `cli/Demo.java` for wiring up workers, and `examples/paymentsaga` for a saga with
+compensation.
+
+## Testing
+
+```sh
+export LAZARUS_PG_URL='jdbc:postgresql://127.0.0.1:5432/lazarus?user=lazarus&password=lazarus'
+make test      # without LAZARUS_PG_URL the PostgreSQL tests are skipped or not generated
+make sim       # 2000 seeds with faults injected
+make verify    # 200 seeds, each run twice, results must be identical
+make simrun ARGS="--seed=7"
+```
+
+**The tests drop the Lazarus tables in that database.** Never point `LAZARUS_PG_URL` at data you want.
+
+The simulator drives the engine with its own in-process driver. It does **not** exercise
+`LazarusServer` or gRPC; those are covered by the e2e and server tests only.
+
+CI (`.github/workflows/ci.yml`) has not been run yet.
+
+## Limitations
+
+- One shard.
+- No TLS or authentication. Do not expose the port.
+- Delivery and retry counts are held in memory, so a server restart or takeover gives a failing
+  activity a fresh budget.
+- A replaced server keeps running and can still hand out tasks until one of its writes is rejected.
+- A workflow task that detects non-determinism is only logged by the worker.
+- An exception thrown by workflow code fails the workflow.
+- No per-attempt activity timeouts, metrics or tracing.
+
+## Build notes
+
+The `Makefile` uses the distribution's jars and is the tested build. `pom.xml` is **untested**: it was
+written without access to Maven Central. Its versions follow the distribution packages where possible;
+they are old, so check them for security advisories before deploying.

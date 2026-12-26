@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import dev.lazarus.activity.ActivityRegistry;
+import dev.lazarus.examples.paymentsaga.SimOptions;
 import dev.lazarus.history.Event;
 import dev.lazarus.history.EventType;
 import dev.lazarus.sim.SimConfig;
@@ -56,6 +57,20 @@ class RetryAndPoisonTest {
   }
 
   /**
+   * Delivery limits hold on the saga under constant worker crashes and lost acks, including for
+   * activities a finished workflow abandoned. Duplication is off so the simulator checks the limit.
+   */
+  @Test void deliveryLimitsHoldUnderHeavyWorkerCrashes() {
+    for (long seed = 0; seed < 200; seed++) {
+      SimOptions o = SimOptions.standard(seed);
+      o.netDup = 0;
+      o.workerCrash = 0.5;
+      SimResult r = Simulator.run(o.toConfig());
+      assertTrue(r.violations().isEmpty(), "seed " + seed + ": " + r.violations());
+    }
+  }
+
+  /**
    * An activity that kills its worker on every delivery must not stall its
    * workflow forever: deliveries are bounded and the workflow gets a terminal failure.
    */
@@ -73,6 +88,7 @@ class RetryAndPoisonTest {
       SimResult r = Simulator.run(c);
       assertTrue(r.violations().isEmpty() && r.stillOpen() == 0, "seed " + seed + " did not converge: " + r.violations());
       assertEquals(5, r.failed(), "seed " + seed + ": expected all 5 workflows to fail");
+      assertEquals(15, r.activityRuns(), "seed " + seed + ": each of the 5 activities runs exactly 3 times");
       for (var h : r.finalHistories().values()) {
         Event last = h.get(h.size() - 1);
         assertTrue(last.type() == EventType.WORKFLOW_FAILED && last.workflowFailed().error().contains("attempts exhausted"),

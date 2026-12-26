@@ -3,6 +3,7 @@ package dev.lazarus.network;
 import dev.lazarus.clock.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -25,11 +26,19 @@ public final class MemoryQueue implements TaskQueue {
   private final Clock clock;
   private final QueueFaults faults;
   private final Map<String, LinkedHashMap<String, T>> queues = new HashMap<>(); // insertion order = arrival order
+  private final String tokenPrefix;
   private long seq;
 
   public MemoryQueue(Clock clock) { this(clock, QueueFaults.NONE); }
 
-  public MemoryQueue(Clock clock, QueueFaults faults) {
+  public MemoryQueue(Clock clock, QueueFaults faults) { this(clock, faults, ""); }
+
+  /**
+   * @param tokenPrefix tells this queue's lease tokens apart from those of an earlier queue: the
+   *     counter restarts at zero, and workers that outlive a server still hold its tokens
+   */
+  public MemoryQueue(Clock clock, QueueFaults faults, String tokenPrefix) {
+    this.tokenPrefix = tokenPrefix;
     this.clock = clock;
     this.faults = faults == null ? QueueFaults.NONE : faults;
   }
@@ -42,6 +51,13 @@ public final class MemoryQueue implements TaskQueue {
     q(queue).put(id, new T(id, workflowId, payload, 0));
   }
 
+  @Override public synchronized void enqueueIfAbsent(String queue, String workflowId, byte[] payload) {
+    for (T t : q(queue).values()) {
+      if (t.workflowId.equals(workflowId) && Arrays.equals(t.payload, payload)) return;
+    }
+    enqueue(queue, workflowId, payload);
+  }
+
   @Override public synchronized Optional<Task> poll(String queue, Duration lease) {
     LinkedHashMap<String, T> tasks = q(queue);
     Instant now = clock.now();
@@ -51,7 +67,7 @@ public final class MemoryQueue implements TaskQueue {
     for (T t : tasks.values()) {
       if (t.leaseUntil != null) continue;
       if (t.visibleAt != null && now.isBefore(t.visibleAt)) continue;
-      t.token = Long.toString(++seq);
+      t.token = tokenPrefix + ++seq;
       t.leaseUntil = now.plus(lease);
       t.deliveryCount++;
       Task out = new Task(t.token, t.workflowId, t.payload, t.deliveryCount);

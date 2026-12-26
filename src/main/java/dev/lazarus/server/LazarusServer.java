@@ -28,6 +28,7 @@ import dev.lazarus.history.EventCodec;
 import dev.lazarus.history.EventType;
 import dev.lazarus.network.LeaseExpiredException;
 import dev.lazarus.network.MemoryQueue;
+import dev.lazarus.network.QueueFaults;
 import dev.lazarus.network.Task;
 import dev.lazarus.network.TaskQueue;
 import dev.lazarus.storage.Store;
@@ -100,8 +101,9 @@ public final class LazarusServer implements AutoCloseable {
   public LazarusServer(Options o) {
     if (o.store == null) throw new IllegalArgumentException("Options.store is required");
     this.o = o;
-    this.queue = o.queue != null ? o.queue : new MemoryQueue(o.clock);
     this.fence = o.store.acquireFence(o.shard, o.owner);
+    // A caller that supplies its own queue must keep lease tokens unique across servers itself.
+    this.queue = o.queue != null ? o.queue : new MemoryQueue(o.clock, QueueFaults.NONE, fence + "-");
     o.log.accept("acquired shard " + o.shard + " with fencing token " + fence);
     recover();
     this.background = Thread.ofPlatform().daemon().name("lazarus-background").unstarted(this::backgroundLoop);
@@ -172,6 +174,15 @@ public final class LazarusServer implements AutoCloseable {
 
   private static boolean terminal(List<Event> h) { return !h.isEmpty() && h.get(h.size() - 1).type().isTerminal(); }
 
+  /** Whether history holds exactly these events after {@code version}; matching ids alone could be another writer's. */
+  private static boolean contains(List<Event> h, long version, List<Event> events) {
+    if (h.size() < version + events.size()) return false;
+    for (int i = 0; i < events.size(); i++) {
+      if (!EventCodec.toJson(h.get((int) version + i)).equals(EventCodec.toJson(events.get(i)))) return false;
+    }
+    return true;
+  }
+
   private static dev.lazarus.api.Event toPb(Event ev) {
     return dev.lazarus.api.Event.newBuilder().setEventId(ev.eventId()).setType(ev.type().name())
         .setJson(ByteString.copyFromUtf8(EventCodec.toJson(ev))).build();
@@ -188,9 +199,10 @@ public final class LazarusServer implements AutoCloseable {
 
   private void enqueueWorkflowTask(String wfId) { queue.enqueue(WORKFLOW_QUEUE, wfId, wfId.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
 
+  /** Idempotent: the sweep and a decision response may both publish the same activity. */
   private void enqueueActivity(String wfId, Event scheduled) {
     Event.ActivityScheduled a = scheduled.activityScheduled();
-    queue.enqueue(ACTIVITY_QUEUE, wfId, new TaskPayload(wfId, scheduled.eventId(), a.activityType(), a.input(), a.maxAttempts()).encode());
+    queue.enqueueIfAbsent(ACTIVITY_QUEUE, wfId, new TaskPayload(wfId, scheduled.eventId(), a.activityType(), a.input(), a.maxAttempts()).encode());
   }
 
   /**
@@ -245,8 +257,12 @@ public final class LazarusServer implements AutoCloseable {
         try {
           append(id, h.size(), List.of(Event.timerFired(h.size() + 1L, now, new Event.TimerFired(e.eventId()))));
           enqueueWorkflowTask(id);
-        } catch (StoreException ignored) {
-          // lost a race or a transient fault: revisited on the next scan
+        } catch (StoreException.StaleFence ignored) {
+          // zombie: the new owner fires it
+        } catch (StoreException fault) {
+          // A lost race or a fault. The append may have committed, and then no later scan would
+          // see this timer as due, so queue the workflow task now. A spurious one is harmless.
+          enqueueWorkflowTask(id);
         }
         break; // history changed; revisit this workflow on the next scan
       }
@@ -272,12 +288,12 @@ public final class LazarusServer implements AutoCloseable {
     }
   }
 
-  private enum Outcome { RETRY, PERSISTED, RESOLVED }
+  private enum Outcome { RETRY, RECORDED }
 
   /**
    * Appends an activity's completion or terminal failure. Idempotent: a
    * duplicate delivery, a late result for a finished workflow, or an earlier
-   * append whose ack was lost all come back RESOLVED instead of a second event.
+   * append whose ack was lost all come back RECORDED instead of adding a second event.
    */
   private Outcome recordActivityOutcome(String wfId, long scheduledId, byte[] result, String failure) {
     for (int attempt = 0; attempt < 5; attempt++) {
@@ -285,23 +301,23 @@ public final class LazarusServer implements AutoCloseable {
       try {
         h = o.store.getHistory(wfId);
       } catch (StoreException.NotFound e) {
-        return Outcome.RESOLVED;
+        return Outcome.RECORDED;
       } catch (StoreException e) {
         continue;
       }
-      if (terminal(h) || resolved(h).contains(scheduledId)) return Outcome.RESOLVED;
+      if (terminal(h) || resolved(h).contains(scheduledId)) return Outcome.RECORDED;
       long id = h.size() + 1L;
       Event ev = failure != null
           ? Event.activityFailed(id, now(), new Event.ActivityFailed(scheduledId, failure))
           : Event.activityCompleted(id, now(), new Event.ActivityCompleted(scheduledId, result));
       try {
         append(wfId, h.size(), List.of(ev));
-        return Outcome.PERSISTED;
+        return Outcome.RECORDED;
       } catch (StoreException.StaleFence e) {
         return Outcome.RETRY;
       } catch (StoreException e) {
         // Version conflict or an ambiguous failure: loop. The next iteration re-reads history and,
-        // if our append actually landed, reports RESOLVED.
+        // if our append actually landed, reports RECORDED.
       }
     }
     return Outcome.RETRY;
@@ -345,6 +361,8 @@ public final class LazarusServer implements AutoCloseable {
         try {
           append(req.getWorkflowId(), 0, List.of(start));
         } catch (StoreException.VersionConflict e) {
+          // Possibly a retry of a start whose ack was lost before its task was queued.
+          queue.enqueueIfAbsent(WORKFLOW_QUEUE, req.getWorkflowId(), req.getWorkflowId().getBytes(java.nio.charset.StandardCharsets.UTF_8));
           throw Status.ALREADY_EXISTS.withDescription("workflow already exists").asRuntimeException();
         } catch (StoreException.Unavailable e) {
           // The start may have committed with its ack lost: if history exists, it did.
@@ -437,8 +455,7 @@ public final class LazarusServer implements AutoCloseable {
             if (!events.isEmpty()) {
               try {
                 List<Event> h = o.store.getHistory(req.getWorkflowId());
-                landed = h.size() == req.getExpectedVersion() + events.size()
-                    && h.get(h.size() - 1).eventId() == events.get(events.size() - 1).eventId();
+                landed = contains(h, req.getExpectedVersion(), events);
               } catch (StoreException ignored) {
                 // still unknown: report the original failure
               }
@@ -479,6 +496,8 @@ public final class LazarusServer implements AutoCloseable {
             throw e;
           }
           if (terminal(h) || resolved(h).contains(p.scheduledEventId())) {
+            // The outcome may have committed without its workflow task ever being queued.
+            if (!terminal(h)) enqueueWorkflowTask(p.workflowId());
             ack(ACTIVITY_QUEUE, t.token()); // late or duplicate delivery
             continue;
           }
@@ -488,7 +507,7 @@ public final class LazarusServer implements AutoCloseable {
             Outcome oc = recordActivityOutcome(p.workflowId(), p.scheduledEventId(), null, ActivityWorker.EXHAUSTED_MESSAGE);
             if (oc != Outcome.RETRY) {
               ack(ACTIVITY_QUEUE, t.token());
-              if (oc == Outcome.PERSISTED) enqueueWorkflowTask(p.workflowId());
+              enqueueWorkflowTask(p.workflowId());
             }
             continue;
           }
@@ -507,7 +526,7 @@ public final class LazarusServer implements AutoCloseable {
         Outcome oc = recordActivityOutcome(req.getWorkflowId(), req.getScheduledEventId(), req.getResult().toByteArray(), null);
         if (oc == Outcome.RETRY) throw Status.UNAVAILABLE.withDescription("could not record the activity outcome").asRuntimeException();
         ack(ACTIVITY_QUEUE, req.getToken());
-        if (oc == Outcome.PERSISTED) enqueueWorkflowTask(req.getWorkflowId());
+        enqueueWorkflowTask(req.getWorkflowId()); // RESOLVED too: our own append may have lost its ack
         return Empty.getDefaultInstance();
       });
     }
@@ -535,7 +554,7 @@ public final class LazarusServer implements AutoCloseable {
         Outcome oc = recordActivityOutcome(req.getWorkflowId(), req.getScheduledEventId(), null, req.getError());
         if (oc == Outcome.RETRY) throw Status.UNAVAILABLE.withDescription("could not record the activity outcome").asRuntimeException();
         ack(ACTIVITY_QUEUE, req.getToken());
-        if (oc == Outcome.PERSISTED) enqueueWorkflowTask(req.getWorkflowId());
+        enqueueWorkflowTask(req.getWorkflowId()); // RESOLVED too: our own append may have lost its ack
         return Empty.getDefaultInstance();
       });
     }

@@ -13,6 +13,13 @@ import java.util.Optional;
 public interface TaskQueue {
   void enqueue(String queue, String workflowId, byte[] payload);
 
+  /**
+   * Enqueues unless the queue already holds an unacked task (waiting, leased or
+   * backing off) with this workflow id and payload. A second entry would carry
+   * its own delivery count and let a poison task escape its delivery limit.
+   */
+  void enqueueIfAbsent(String queue, String workflowId, byte[] payload);
+
   /** Leases the next visible task, or empty if none. Never blocks. */
   Optional<Task> poll(String queue, Duration lease);
 

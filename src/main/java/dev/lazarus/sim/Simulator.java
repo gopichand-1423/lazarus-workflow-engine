@@ -63,6 +63,7 @@ public final class Simulator {
   private boolean lostFence;
   private int failovers, zombieRejected, workerCrashes, activityRuns;
   private final List<String> extraViolations = new ArrayList<>();
+  private final Map<String, Integer> bodyRuns = new HashMap<>(); // per scheduled activity
 
   private Simulator(SimConfig cfg) {
     this.cfg = cfg;
@@ -253,7 +254,7 @@ public final class Simulator {
 
   private void enqueue(String wfId, Event scheduled) {
     Event.ActivityScheduled a = scheduled.activityScheduled();
-    queue.enqueue(QUEUE, wfId, new TaskPayload(wfId, scheduled.eventId(), a.activityType(), a.input(), a.maxAttempts()).encode());
+    queue.enqueueIfAbsent(QUEUE, wfId, new TaskPayload(wfId, scheduled.eventId(), a.activityType(), a.input(), a.maxAttempts()).encode());
   }
 
   private boolean checkNonDeterminism(Execution exec, String wfId) {
@@ -301,6 +302,9 @@ public final class Simulator {
       } catch (StoreException e) {
         continue;
       }
+      // A terminal append whose ack was lost leaves the workflow in `open`; its abandoned
+      // activities must not be published again.
+      if (hist.get(hist.size() - 1).type().isTerminal()) continue;
       Set<Long> resolved = resolvedActivities(hist);
       for (Event e : hist) if (e.type() == EventType.ACTIVITY_SCHEDULED && !resolved.contains(e.eventId())) enqueue(wfId, e);
     }
@@ -318,7 +322,10 @@ public final class Simulator {
   private void serveOneTask(Map<String, Integer> attempts) {
     ActivityWorker.Result res = worker.pollAndExecute();
     if (!res.found()) return;
-    if (!res.exhausted()) activityRuns++;
+    if (!res.exhausted()) {
+      activityRuns++;
+      checkDeliveryLimit(res);
+    }
     // A crash only means something if the body actually ran.
     if (!res.exhausted() && cfg.workerCrashRate > 0 && rng.nextDouble() < cfg.workerCrashRate) {
       // The body already ran (any external side effect has happened) but the worker dies before
@@ -348,6 +355,18 @@ public final class Simulator {
     if (oc == Outcome.PERSISTED || oc == Outcome.RESOLVED) {
       try { queue.ack(QUEUE, res.token()); } catch (LeaseExpiredException ignored) { /* lapsed */ }
     }
+  }
+
+  /**
+   * No activity body may run more often than its limit, however workers die. Not checked with
+   * network duplication on: a duplicated task is a second copy with its own delivery count.
+   */
+  private void checkDeliveryLimit(ActivityWorker.Result res) {
+    int limit = res.maxAttempts() > 0 ? res.maxAttempts() : cfg.maxAttemptsPerActivity;
+    if (cfg.networkDuplicateRate > 0 || limit <= 0) return;
+    String key = res.workflowId() + ":" + res.scheduledEventId();
+    int n = bodyRuns.merge(key, 1, Integer::sum);
+    if (n > limit) extraViolations.add("activity " + key + " ran " + n + " times, limit " + limit);
   }
 
   /**

@@ -27,7 +27,7 @@ workflow task is queued; the worker's replay delivers them in recorded order.
 | `activity` | ActivityFn, ActivityContext, ActivityRegistry, TaskPayload, ActivityWorker | activity SDK; driver-level poll/execute (never acks) |
 | `sim` | Simulator, SimConfig, SimResult, Invariant(s), SeededFaults, FaultStore | DST harness |
 | `examples.paymentsaga` | PaymentSaga, SimOptions | demo workflow + simulation profile |
-| `cli` | SimRun | sweep / replay / determinism-verify |
+| `cli` | SimRun, ServerMain, Demo | sweep / replay / determinism-verify; run a server; takeover demo |
 | `server` | LazarusServer | both gRPC services + timers + recovery |
 | `sdk` | LazarusClient, WorkflowWorker, ActivityRunner | worker SDK |
 
@@ -83,7 +83,7 @@ InvalidEvents→INVALID_ARGUMENT, other store errors→UNAVAILABLE.
 - **Poison pill**: on poll, if `deliveryCount > limit`, server records terminal "activity attempts exhausted" instead of dispatching.
 - **Timers**: background loop scans open workflows for TimerStarted without Fired/Cancelled whose `fireTime <= now`, appends TimerFired.
 - **Recovery/failover**: `new LazarusServer` acquires a higher fence, re-queues workflow tasks and unresolved activities for all open
-  workflows; a periodic sweep re-queues unresolved activities. A server whose append hits StaleFence marks itself stale and refuses work.
+  workflows; a periodic sweep re-queues unresolved activities that have no queue entry (`enqueueIfAbsent`). Lease tokens are prefixed with the fence. A server whose append hits StaleFence marks itself stale and refuses work.
 
 ## Simulator (`sim`)
 Single thread of control, `VirtualClock`, **one seeded `java.util.Random`** for all faults. Tick loop picks an acting engine

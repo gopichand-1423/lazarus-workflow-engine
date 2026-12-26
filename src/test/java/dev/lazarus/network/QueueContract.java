@@ -57,6 +57,31 @@ public abstract class QueueContract {
     assertThrows(LeaseExpiredException.class, () -> q.heartbeat(Q, first.token(), LEASE));
   }
 
+  @Test void enqueueIfAbsentAddsNothingWhileTheTaskIsUnacked() {
+    q.enqueueIfAbsent(Q, "w", b("x"));
+    q.enqueueIfAbsent(Q, "w", b("x")); // waiting
+    Task t = q.poll(Q, LEASE).orElseThrow();
+    q.enqueueIfAbsent(Q, "w", b("x")); // leased
+    assertTrue(q.poll(Q, LEASE).isEmpty());
+    q.nackAfter(Q, t.token(), Duration.ofSeconds(5));
+    q.enqueueIfAbsent(Q, "w", b("x")); // backing off
+    assertTrue(q.poll(Q, LEASE).isEmpty());
+    vc.advanceTo(T0.plusSeconds(6));
+    Task again = q.poll(Q, LEASE).orElseThrow();
+    assertEquals(2, again.deliveryCount(), "the delivery count must survive re-publishing");
+  }
+
+  @Test void enqueueIfAbsentAddsAfterAckAndForDifferentTasks() {
+    q.enqueueIfAbsent(Q, "w", b("x"));
+    q.ack(Q, q.poll(Q, LEASE).orElseThrow().token());
+    q.enqueueIfAbsent(Q, "w", b("x"));
+    q.enqueueIfAbsent(Q, "w", b("y"));
+    q.enqueueIfAbsent(Q, "v", b("x"));
+    q.enqueueIfAbsent("other", "w", b("x"));
+    for (int i = 0; i < 3; i++) assertTrue(q.poll(Q, LEASE).isPresent());
+    assertTrue(q.poll("other", LEASE).isPresent());
+  }
+
   @Test void heartbeatExtendsLease() {
     q.enqueue(Q, "w", b("x"));
     Task t = q.poll(Q, LEASE).orElseThrow();

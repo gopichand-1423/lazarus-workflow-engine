@@ -54,3 +54,10 @@
 5. The Go archive's README describes features (Compose, CI, gRPC demo) that the Java tree lacks.
 6. `SimRun` flag names differ from the Go CLI (`--retry-backoff-seconds`, `--seed=`; no `-` single-dash flags documented).
 7. Old checkpoint tarballs in outputs are incomplete (see PROGRESS.md); only `lazarus-java-handoff.tar.gz` is current.
+
+## Added 26 Dec 2026
+- Activity publishing is idempotent (`TaskQueue.enqueueIfAbsent`, keyed on workflow id + payload); a second
+  entry would carry its own delivery count. Workflow tasks are NOT deduplicated after a new event: a leased
+  task may hold older history.
+- After any append that may have committed, queue a workflow task; a spurious one only costs a replay.
+- Lease tokens carry the fencing token, so they differ between servers without extra randomness.

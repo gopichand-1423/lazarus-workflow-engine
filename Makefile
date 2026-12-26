@@ -54,7 +54,7 @@ simrun: compile
 demo: compile
 	@java -cp "$(CP)" dev.lazarus.cli.Demo
 
-# Run the server: make server ARGS="--port=7233 --pg-url=jdbc:postgresql://..."
+# Run the server (quote the URL, it contains '&'): make server ARGS="--port=7233 --pg-url='jdbc:postgresql://...'"
 server: compile
 	@java -cp "$(CP)" dev.lazarus.cli.ServerMain $(ARGS)
 

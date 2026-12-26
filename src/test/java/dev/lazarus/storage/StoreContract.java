@@ -52,6 +52,20 @@ public abstract class StoreContract {
     assertEquals(1, s.acquireFence(1, "b"));
   }
 
+  /** Replay must see the recorded times exactly; a store that rounds them changes what workflow code observes. */
+  @Test void timestampsRoundTripToTheNanosecond() {
+    long f = fresh(0);
+    Instant at = Instant.parse("2026-01-01T00:00:00.123456789Z");
+    Instant fire = Instant.parse("2026-01-01T01:00:00.987654321Z");
+    s.appendEvents(0, f, "w", 0, List.of(
+        Event.workflowStarted(1, at, new Event.WorkflowStarted("w", "t", null)),
+        Event.timerStarted(2, at, new Event.TimerStarted("2", fire))));
+    List<Event> h = s.getHistory("w");
+    assertEquals(at, h.get(0).timestamp());
+    assertEquals(at, h.get(1).timestamp());
+    assertEquals(fire, h.get(1).timerStarted().fireTime());
+  }
+
   @Test void staleFenceRejectedAndLeavesNoTrace() {
     s = newStore();
     long old = s.acquireFence(0, "A");
