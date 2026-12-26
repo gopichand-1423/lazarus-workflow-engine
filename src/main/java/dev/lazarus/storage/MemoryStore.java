@@ -23,6 +23,7 @@ public final class MemoryStore implements Store, StoreTestHooks {
 
   private final Map<String, Wf> workflows = new HashMap<>();
   private final Map<Integer, long[]> shards = new HashMap<>(); // shard -> {epoch}
+  private final Map<String, Integer> attempts = new HashMap<>();
   private final StoreFaults faults;
   private boolean noFence;
   private int staleCommits;
@@ -70,6 +71,20 @@ public final class MemoryStore implements Store, StoreTestHooks {
     if (rec != null && fence < rec[0]) staleCommits++; // only reachable with fencing disabled
 
     if (faults.shouldFailAfterCommit("append")) throw new StoreException.Unavailable("injected: committed, ack lost");
+  }
+
+  @Override public synchronized int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    if (faults.shouldFail("attempt")) throw new StoreException.Unavailable("injected");
+    long[] rec = shards.get(shard);
+    if (!noFence && (rec == null || fence < rec[0])) throw new StoreException.StaleFence();
+    int n = attempts.merge(workflowId + "\n" + scheduledEventId, 1, Integer::sum);
+    if (faults.shouldFailAfterCommit("attempt")) throw new StoreException.Unavailable("injected: committed, ack lost");
+    return n;
+  }
+
+  @Override public synchronized int attemptCount(String workflowId, long scheduledEventId) {
+    if (faults.shouldFail("attempt_count")) throw new StoreException.Unavailable("injected");
+    return attempts.getOrDefault(workflowId + "\n" + scheduledEventId, 0);
   }
 
   @Override public synchronized List<Event> getHistory(String workflowId) {

@@ -27,7 +27,9 @@ pg_ctlcluster 16 main start
 make server ARGS="--port=7233 --migrate --pg-url='jdbc:postgresql://127.0.0.1:5432/lazarus?user=lazarus&password=lazarus'"
 ```
 
-`--migrate` creates the tables if they are missing; it does not upgrade an existing schema. Starting
+`--migrate` creates the tables, or adds the ones an older database lacks; the server refuses to start
+on an out-of-date schema. `--activity-attempt-timeout=SECONDS` caps how long one attempt can keep its
+lease by heartbeating (off by default). Starting
 a second server on the same database takes over from the first. Workers must then reach the new one,
 which this repository does not automate (no load balancer or discovery).
 
@@ -66,12 +68,15 @@ CI (`.github/workflows/ci.yml`) has not been run yet.
 
 - One shard.
 - No TLS or authentication. Do not expose the port.
-- Delivery and retry counts are held in memory, so a server restart or takeover gives a failing
-  activity a fresh budget.
+- Attempts are counted when an activity is handed out. A lost response can use up an attempt whose
+  body never ran.
+- After a takeover, an activity on its last attempt gets one lease period (default 30 s) to report
+  success. A longer-running one is declared failed, and a failure it reports loses its message.
+- The attempt timeout cannot stop the old body, and a success it reports late is still accepted.
 - A replaced server keeps running and can still hand out tasks until one of its writes is rejected.
 - A workflow task that detects non-determinism is only logged by the worker.
 - An exception thrown by workflow code fails the workflow.
-- No per-attempt activity timeouts, metrics or tracing.
+- The attempt timeout is one server-wide setting, not per activity. No metrics or tracing.
 
 ## Build notes
 

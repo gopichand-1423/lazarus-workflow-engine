@@ -35,6 +35,18 @@ final class FaultStore implements Store, StoreTestHooks {
     if (sf.shouldFailAfterCommit("append")) throw new StoreException.Unavailable("injected: committed, ack lost");
   }
 
+  @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    if (sf.shouldFail("attempt")) throw new StoreException.Unavailable("injected");
+    int n = inner.recordAttempt(shard, fence, workflowId, scheduledEventId);
+    if (sf.shouldFailAfterCommit("attempt")) throw new StoreException.Unavailable("injected: committed, ack lost");
+    return n;
+  }
+
+  @Override public int attemptCount(String workflowId, long scheduledEventId) {
+    if (sf.shouldFail("attempt_count")) throw new StoreException.Unavailable("injected");
+    return inner.attemptCount(workflowId, scheduledEventId);
+  }
+
   @Override public List<Event> getHistory(String workflowId) {
     if (sf.shouldFail("get")) throw new StoreException.Unavailable("injected");
     return inner.getHistory(workflowId);

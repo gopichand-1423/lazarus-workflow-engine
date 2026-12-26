@@ -27,7 +27,16 @@ import java.util.concurrent.BlockingQueue;
  * zombie owner's commit is impossible, not merely unlikely.
  */
 public final class PostgresStore implements Store, AutoCloseable {
-  /** Creates the schema. Apply once to a fresh database (a real deployment would use a migration tool). */
+  private static final String ATTEMPTS_TABLE = """
+      CREATE TABLE IF NOT EXISTS activity_attempts (
+          workflow_id        text    NOT NULL,
+          scheduled_event_id bigint  NOT NULL,
+          attempts           integer NOT NULL CHECK (attempts > 0),
+          PRIMARY KEY (workflow_id, scheduled_event_id)
+      );
+      """;
+
+  /** The full schema (a real deployment would use a migration tool). */
   public static final String SCHEMA = """
       CREATE TABLE shards (
           shard_id integer PRIMARY KEY,
@@ -48,7 +57,7 @@ public final class PostgresStore implements Store, AutoCloseable {
           data        jsonb  NOT NULL,
           PRIMARY KEY (workflow_id, event_id)
       ) PARTITION BY HASH (workflow_id);
-      """ + partitions();
+      """ + partitions() + ATTEMPTS_TABLE;
 
   private static String partitions() {
     StringBuilder sb = new StringBuilder();
@@ -144,18 +153,24 @@ public final class PostgresStore implements Store, AutoCloseable {
   @FunctionalInterface
   private interface SqlWork<T> { T run(Connection c) throws SQLException; }
 
-  /** Creates the schema in the connected database. */
+  /** Creates the schema, or adds what an older one lacks. Safe to run again. */
   public void migrate() {
+    String sql = queryScalar("SELECT to_regclass('shards')") == null ? SCHEMA : ATTEMPTS_TABLE;
     tx(c -> {
-      try (Statement st = c.createStatement()) { st.execute(SCHEMA); }
+      try (Statement st = c.createStatement()) { st.execute(sql); }
       return null;
     });
+  }
+
+  /** Whether every table this version needs exists. */
+  public boolean schemaIsCurrent() {
+    return queryScalar("SELECT to_regclass('shards')") != null && queryScalar("SELECT to_regclass('activity_attempts')") != null;
   }
 
   /** Drops the Lazarus tables (tests only). */
   public void dropAll() {
     tx(c -> {
-      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards CASCADE"); }
+      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts CASCADE"); }
       return null;
     });
   }
@@ -281,6 +296,38 @@ public final class PostgresStore implements Store, AutoCloseable {
       ps.setString(3, workflowId);
       ps.executeUpdate();
     }
+  }
+
+  @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    return tx(c -> {
+      // FOR SHARE for the same reason as in appendEvents: a takeover must wait for us.
+      try (PreparedStatement ps = c.prepareStatement("SELECT epoch FROM shards WHERE shard_id = ? FOR SHARE")) {
+        ps.setInt(1, shard);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (!rs.next() || fence < rs.getLong(1)) throw new StoreException.StaleFence();
+        }
+      }
+      try (PreparedStatement ps = c.prepareStatement(
+          "INSERT INTO activity_attempts (workflow_id, scheduled_event_id, attempts) VALUES (?, ?, 1) "
+              + "ON CONFLICT (workflow_id, scheduled_event_id) DO UPDATE SET attempts = activity_attempts.attempts + 1 RETURNING attempts")) {
+        ps.setString(1, workflowId);
+        ps.setLong(2, scheduledEventId);
+        try (ResultSet rs = ps.executeQuery()) {
+          rs.next();
+          return rs.getInt(1);
+        }
+      }
+    });
+  }
+
+  @Override public int attemptCount(String workflowId, long scheduledEventId) {
+    return tx(c -> {
+      try (PreparedStatement ps = c.prepareStatement("SELECT attempts FROM activity_attempts WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.setLong(2, scheduledEventId);
+        try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getInt(1) : 0; }
+      }
+    });
   }
 
   @Override public List<Event> getHistory(String workflowId) {

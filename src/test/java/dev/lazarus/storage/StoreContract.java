@@ -66,6 +66,19 @@ public abstract class StoreContract {
     assertEquals(fire, h.get(1).timerStarted().fireTime());
   }
 
+  @Test void attemptsAreCountedPerActivityAndSurviveATakeover() {
+    long f = fresh(0);
+    assertEquals(0, s.attemptCount("w", 2));
+    assertEquals(1, s.recordAttempt(0, f, "w", 2));
+    assertEquals(2, s.recordAttempt(0, f, "w", 2));
+    assertEquals(1, s.recordAttempt(0, f, "w", 3));
+    assertEquals(1, s.recordAttempt(0, f, "v", 2));
+    long g = s.acquireFence(0, "next");
+    assertThrows(StoreException.StaleFence.class, () -> s.recordAttempt(0, f, "w", 2));
+    assertEquals(2, s.attemptCount("w", 2), "a rejected write must not count");
+    assertEquals(3, s.recordAttempt(0, g, "w", 2));
+  }
+
   @Test void staleFenceRejectedAndLeavesNoTrace() {
     s = newStore();
     long old = s.acquireFence(0, "A");

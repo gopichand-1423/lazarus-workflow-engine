@@ -13,6 +13,8 @@ import dev.lazarus.api.ActivityTask;
 import dev.lazarus.api.DescribeWorkflowRequest;
 import dev.lazarus.api.HeartbeatRequest;
 import dev.lazarus.api.PollRequest;
+import dev.lazarus.api.RespondActivityCompletedRequest;
+import dev.lazarus.api.RespondActivityFailedRequest;
 import dev.lazarus.api.RespondWorkflowTaskRequest;
 import dev.lazarus.api.StartWorkflowRequest;
 import dev.lazarus.api.WorkflowStatus;
@@ -25,6 +27,7 @@ import dev.lazarus.sdk.WorkflowWorker;
 import dev.lazarus.storage.MemoryStore;
 import dev.lazarus.storage.Store;
 import dev.lazarus.storage.StoreException;
+import dev.lazarus.storage.StoreFaults;
 import dev.lazarus.workflow.WorkflowFn;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -58,6 +61,8 @@ class LazarusServerTest {
     @Override public long acquireFence(int shard, String owner) { return inner.acquireFence(shard, owner); }
     @Override public long currentFence(int shard) { return inner.currentFence(shard); }
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
+    @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
+    @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
 
     @Override public void appendEvents(int shard, long fence, String id, long version, List<Event> events) {
       inner.appendEvents(shard, fence, id, version, events);
@@ -80,6 +85,8 @@ class LazarusServerTest {
     @Override public long acquireFence(int shard, String owner) { return inner.acquireFence(shard, owner); }
     @Override public long currentFence(int shard) { return inner.currentFence(shard); }
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
+    @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
+    @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
     @Override public List<Event> getHistory(String id) { return inner.getHistory(id); }
 
     @Override public void appendEvents(int shard, long fence, String id, long version, List<Event> events) {
@@ -223,6 +230,124 @@ class LazarusServerTest {
     StatusRuntimeException e = assertThrows(StatusRuntimeException.class,
         () -> client.worker.recordActivityHeartbeat(HeartbeatRequest.newBuilder().setToken(old).build()));
     assertEquals(Status.Code.NOT_FOUND, e.getStatus().getCode());
+  }
+
+  private static final PollRequest POLL = PollRequest.newBuilder().setWorkerId("p").build();
+
+  private void takeOver(Store store, Consumer<LazarusServer.Options> tune) throws Exception {
+    cleanup();
+    closer.clear();
+    serve(store, tune);
+  }
+
+  private static boolean has(Store store, EventType type) {
+    return store.getHistory("w").stream().anyMatch(e -> e.type() == type);
+  }
+
+  private void heartbeat(String token) {
+    client.worker.recordActivityHeartbeat(HeartbeatRequest.newBuilder().setToken(token).build());
+  }
+
+  private void complete(ActivityTask t) {
+    client.worker.respondActivityCompleted(RespondActivityCompletedRequest.newBuilder()
+        .setToken(t.getToken()).setWorkflowId(t.getWorkflowId()).setScheduledEventId(t.getScheduledEventId()).build());
+  }
+
+  private void reportFailure(ActivityTask t) {
+    client.worker.respondActivityFailed(RespondActivityFailedRequest.newBuilder()
+        .setToken(t.getToken()).setWorkflowId(t.getWorkflowId()).setScheduledEventId(t.getScheduledEventId()).setError("boom").build());
+  }
+
+  /** Attempts are persisted: a takeover does not give a poison activity a fresh budget. */
+  @Test void takeoverDoesNotResetTheAttemptCount() throws Exception {
+    MemoryStore store = new MemoryStore();
+    Consumer<LazarusServer.Options> two = o -> {
+      o.defaultMaxAttempts = 2;
+      o.activityLease = Duration.ofMillis(150);
+    };
+    serve(store, two);
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    assertEquals(1, pollActivity(POLL).getAttempt());
+    takeOver(store, two);
+    assertEquals(2, pollActivity(POLL).getAttempt());
+    takeOver(store, two);
+    for (long end = System.nanoTime() + 5_000_000_000L; !has(store, EventType.ACTIVITY_FAILED); ) {
+      assertFalse(client.worker.pollActivityTask(POLL).getHasTask(), "a third attempt was handed out");
+      assertTrue(System.nanoTime() < end, "the activity was never declared failed");
+    }
+  }
+
+  /** The previous server's last attempt may still be running: it gets a lease period to report. */
+  @Test void takeoverDoesNotFailALastAttemptThatIsStillRunning() throws Exception {
+    MemoryStore store = new MemoryStore();
+    Consumer<LazarusServer.Options> one = o -> {
+      o.defaultMaxAttempts = 1;
+      o.activityLease = Duration.ofSeconds(3);
+    };
+    serve(store, one);
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    ActivityTask running = pollActivity(POLL);
+    takeOver(store, one);
+    workflowWorker(ONE_ACTIVITY);
+    for (int i = 0; i < 3; i++) assertFalse(client.worker.pollActivityTask(POLL).getHasTask());
+    assertFalse(has(store, EventType.ACTIVITY_FAILED), "failed while the attempt could still be running");
+    complete(running);
+    awaitCompleted("w");
+  }
+
+  @Test void heartbeatsCannotExtendAnAttemptPastItsTimeout() throws Exception {
+    serve(new MemoryStore(), o -> {
+      o.activityLease = Duration.ofMillis(400);
+      o.attemptTimeout = Duration.ofMillis(900);
+    });
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    ActivityTask first = pollActivity(POLL);
+    long begun = System.nanoTime();
+    StatusRuntimeException refused = assertThrows(StatusRuntimeException.class, () -> {
+      while (System.nanoTime() - begun < 5_000_000_000L) {
+        heartbeat(first.getToken());
+        Thread.sleep(50);
+      }
+    });
+    assertEquals(Status.Code.NOT_FOUND, refused.getStatus().getCode());
+    assertTrue(System.nanoTime() - begun > 600_000_000L, "cut off although heartbeats should have carried it past the lease");
+    assertEquals(2, pollActivity(POLL).getAttempt());
+  }
+
+  /** A late failure report from a superseded attempt must not fail the one now running. */
+  @Test void aSupersededAttemptCannotFailTheActivity() throws Exception {
+    MemoryStore store = new MemoryStore();
+    serve(store, o -> {
+      o.defaultMaxAttempts = 2;
+      o.activityLease = Duration.ofMillis(500);
+    });
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    ActivityTask first = pollActivity(POLL);
+    ActivityTask second = pollActivity(POLL);
+    assertEquals(2, second.getAttempt());
+    assertThrows(StatusRuntimeException.class, () -> reportFailure(first));
+    assertFalse(has(store, EventType.ACTIVITY_FAILED));
+    complete(second);
+    awaitCompleted("w");
+  }
+
+  /** The count may or may not have been saved, so the attempt must not start. */
+  @Test void noAttemptStartsUnlessItsCountWasConfirmed() throws Exception {
+    AtomicInteger lost = new AtomicInteger();
+    MemoryStore store = new MemoryStore(new StoreFaults() {
+      @Override public boolean shouldFail(String op) { return false; }
+      @Override public boolean shouldFailAfterCommit(String op) { return op.equals("attempt") && lost.compareAndSet(0, 1); }
+    });
+    serve(store, o -> o.activityLease = Duration.ofMillis(200));
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    StatusRuntimeException e = assertThrows(StatusRuntimeException.class, () -> pollActivity(POLL));
+    assertEquals(Status.Code.UNAVAILABLE, e.getStatus().getCode());
+    assertEquals(2, pollActivity(POLL).getAttempt(), "the unconfirmed attempt still counts");
   }
 
   private ActivityTask pollActivity(PollRequest poll) {

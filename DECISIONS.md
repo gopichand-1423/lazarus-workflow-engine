@@ -61,3 +61,8 @@
   task may hold older history.
 - After any append that may have committed, queue a workflow task; a spurious one only costs a replay.
 - Lease tokens carry the fencing token, so they differ between servers without extra randomness.
+- Attempt counts live in their own table, not in history (chosen by the owner): history and replay are
+  unchanged. The count is saved before hand-out, so an uncertain write can lose an attempt, never add one.
+- A new server waits one activity lease before failing an activity whose attempts are used up.
+- A failure report counts only from the current lease holder; a success is accepted from any attempt.
+- The attempt timeout is server-wide; a per-activity one would change the history format.

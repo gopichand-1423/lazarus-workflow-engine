@@ -83,7 +83,7 @@ InvalidEvents→INVALID_ARGUMENT, other store errors→UNAVAILABLE.
 - **Poison pill**: on poll, if `deliveryCount > limit`, server records terminal "activity attempts exhausted" instead of dispatching.
 - **Timers**: background loop scans open workflows for TimerStarted without Fired/Cancelled whose `fireTime <= now`, appends TimerFired.
 - **Recovery/failover**: `new LazarusServer` acquires a higher fence, re-queues workflow tasks and unresolved activities for all open
-  workflows; a periodic sweep re-queues unresolved activities that have no queue entry (`enqueueIfAbsent`). Lease tokens are prefixed with the fence. A server whose append hits StaleFence marks itself stale and refuses work.
+  workflows; a periodic sweep re-queues unresolved activities that have no queue entry (`enqueueIfAbsent`). Lease tokens are prefixed with the fence. Activity attempts are counted in the store (`activity_attempts`) before hand-out. A server whose append hits StaleFence marks itself stale and refuses work.
 
 ## Simulator (`sim`)
 Single thread of control, `VirtualClock`, **one seeded `java.util.Random`** for all faults. Tick loop picks an acting engine

@@ -6,6 +6,7 @@ import io.grpc.Server;
 import io.grpc.netty.NettyServerBuilder;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -16,16 +17,19 @@ import java.util.concurrent.TimeUnit;
 public final class ServerMain {
   private ServerMain() {}
 
-  private static final String USAGE = "usage: ServerMain --pg-url=jdbc:postgresql://... [--port=7233] [--migrate]";
+  private static final String USAGE = "usage: ServerMain --pg-url=jdbc:postgresql://... [--port=7233] [--migrate]\n"
+      + "       [--activity-attempt-timeout=SECONDS]";
 
   public static void main(String[] args) throws Exception {
     int port = 7233;
     String pgUrl = null;
     boolean migrate = false;
+    Duration attemptTimeout = null;
     for (String a : args) {
       if (a.startsWith("--port=")) port = parsePort(a.substring("--port=".length()));
       else if (a.startsWith("--pg-url=")) pgUrl = a.substring("--pg-url=".length());
       else if (a.equals("--migrate")) migrate = true;
+      else if (a.startsWith("--activity-attempt-timeout=")) attemptTimeout = parseSeconds(a.substring("--activity-attempt-timeout=".length()));
       else usage("unknown flag: " + a);
     }
     if (pgUrl == null || pgUrl.isBlank()) usage("--pg-url is required");
@@ -40,14 +44,20 @@ public final class ServerMain {
     }
 
     PostgresStore store = new PostgresStore(pgUrl);
-    // Creating the tables is skipped when they exist, so --migrate is safe on every start.
-    if (migrate && store.queryScalar("SELECT to_regclass('shards')") == null) {
+    // Only adds what is missing, so --migrate is safe on every start.
+    if (migrate && !store.schemaIsCurrent()) {
       store.migrate();
-      log("created the database schema");
+      log("created or upgraded the database schema");
+    }
+    // Checked before taking the shard, so an unusable server never fences off a working one.
+    if (!store.schemaIsCurrent()) {
+      System.err.println("the database schema is missing or out of date: run with --migrate");
+      System.exit(1);
     }
 
     LazarusServer.Options o = new LazarusServer.Options();
     o.store = store;
+    o.attemptTimeout = attemptTimeout;
     o.owner = "server-" + ProcessHandle.current().pid();
     o.log = ServerMain::log;
     LazarusServer core = new LazarusServer(o);
@@ -79,6 +89,17 @@ public final class ServerMain {
     }
     usage("invalid port: " + s);
     return 0; // unreachable
+  }
+
+  private static Duration parseSeconds(String s) {
+    try {
+      long n = Long.parseLong(s);
+      if (n > 0 && n <= 7 * 24 * 3600) return Duration.ofSeconds(n);
+    } catch (NumberFormatException e) {
+      // reported below
+    }
+    usage("invalid number of seconds: " + s);
+    return null; // unreachable
   }
 
   private static void usage(String problem) {

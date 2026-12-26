@@ -1,6 +1,8 @@
 package dev.lazarus.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -9,6 +11,9 @@ import dev.lazarus.examples.paymentsaga.PaymentSaga;
 import dev.lazarus.history.Event;
 import dev.lazarus.history.EventCodec;
 import dev.lazarus.history.EventType;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -17,9 +22,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -62,6 +70,40 @@ class PostgresConcurrencyTest {
       assertEquals(racers - 1, conflicts.get());
       assertEquals(0, other.get());
       assertEquals(2, s.getHistory("w").size());
+    }
+  }
+
+  /** An attempt counted while a takeover is committing must be rejected, not slip in under the old token. */
+  @Test void attemptWriteWaitsForAnInFlightTakeover() throws Exception {
+    try (PostgresStore s = PostgresTestSupport.fresh();
+        Connection takeover = DriverManager.getConnection(System.getenv("LAZARUS_PG_URL"));
+        Statement st = takeover.createStatement();
+        ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      long fence = s.acquireFence(0, "old");
+      takeover.setAutoCommit(false);
+      st.executeUpdate("UPDATE shards SET epoch = epoch + 1 WHERE shard_id = 0"); // held open
+      Future<Integer> write = pool.submit(() -> s.recordAttempt(0, fence, "w", 2));
+      assertThrows(TimeoutException.class, () -> write.get(500, TimeUnit.MILLISECONDS), "did not wait for the takeover");
+      takeover.commit();
+      ExecutionException e = assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+      assertTrue(e.getCause() instanceof StoreException.StaleFence, String.valueOf(e.getCause()));
+      assertEquals(0, s.attemptCount("w", 2));
+    }
+  }
+
+  @Test void migrateUpgradesAnOlderSchemaAndKeepsItsData() throws Exception {
+    try (PostgresStore s = PostgresTestSupport.fresh();
+        Connection c = DriverManager.getConnection(System.getenv("LAZARUS_PG_URL"));
+        Statement st = c.createStatement()) {
+      long fence = s.acquireFence(0, "o");
+      s.appendEvents(0, fence, "w", 0, List.of(started("w")));
+      st.execute("DROP TABLE activity_attempts"); // the schema as it was before attempts were persisted
+      assertFalse(s.schemaIsCurrent());
+      s.migrate();
+      s.migrate();
+      assertTrue(s.schemaIsCurrent());
+      assertEquals(1, s.getHistory("w").size());
+      assertEquals(1, s.recordAttempt(0, fence, "w", 2));
     }
   }
 

@@ -39,5 +39,14 @@ public interface Store {
   List<Event> getHistory(String workflowId);
 
   /** Ids of workflows ON THIS SHARD with no terminal event yet, ascending. */
+  /**
+   * Durably counts one more attempt at an activity and returns the new total. Fenced like
+   * {@link #appendEvents}. An Unavailable MAY have counted: do not start the attempt.
+   */
+  int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId);
+
+  /** Attempts recorded so far; 0 if none. */
+  int attemptCount(String workflowId, long scheduledEventId);
+
   List<String> listOpenWorkflowIds(int shard);
 }

@@ -1,7 +1,7 @@
 # Lazarus — Progress
 
 ## Verification baseline (26 Dec 2026)
-- `make test` with PostgreSQL 16: 102/102 pass. Sources: 49 main, 16 test, 34 generated.
+- `make test` with PostgreSQL 16: 111/111 pass. Sources: 49 main, 16 test, 34 generated.
 - `make sim` (2000 seeds): no violations. `make verify` (200 seeds): identical across two runs.
 - `make demo` runs; `ServerMain` was smoke-tested with `kill -9` and takeover on PostgreSQL.
 
@@ -29,12 +29,18 @@ simulator + payment saga, gRPC server and workers, `SimRun`, `ServerMain`, `Demo
 - Sweep re-published abandoned activities of a closed workflow after a lost terminal ack.
 - Seeds produce different runs than before these fixes.
 
+## Item 3 (26 Dec)
+Attempts are persisted in `activity_attempts` (fenced, counted before hand-out) and replace both
+in-memory counters. `Options.attemptTimeout` caps a lease despite heartbeats. Seven safeguards were
+mutation-checked; each removal fails a test. The simulator does not use the new table.
+
 ## Roadmap (order chosen 26 Dec)
 1. Simulator test gaps (done). 2. CI (written, first run pending). 3. Per-attempt timeouts and persisted
-delivery counts. 4. Prometheus, then OpenTelemetry. 5. Toxiproxy. 6. Multiple shards, TLS/auth, kind.
+delivery counts (done). 4. Prometheus, then OpenTelemetry. 5. Toxiproxy. 6. Multiple shards, TLS/auth, kind.
 
 ## Known issues
-1. Delivery and retry counts are in memory: restart/failover gives a poison activity a fresh budget.
+1. After a takeover, a last attempt has only one lease period to report (heartbeats cannot renew it on
+   the new server). `activity_attempts` rows are never deleted.
 2. The simulator does not exercise `LazarusServer`. Its delivery-limit check is off when network
    duplication is on (a duplicated task has its own count).
 3. A replaced server keeps dispatching until one of its writes is rejected.
@@ -44,7 +50,7 @@ delivery counts. 4. Prometheus, then OpenTelemetry. 5. Toxiproxy. 6. Multiple sh
 
 ## Not implemented
 docker-compose, Prometheus/Grafana, OpenTelemetry, Toxiproxy, kind, multiple shards, TLS/auth,
-per-attempt timeouts, retry jitter, non-retryable errors, persisted timer service.
+per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.
 
 ## Environment
 - Only apt mirrors and GitHub reachable; no Maven Central, no Docker. Distro versions: gRPC 1.41.3,
