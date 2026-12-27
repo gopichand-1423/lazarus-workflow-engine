@@ -23,6 +23,9 @@ public interface TaskQueue {
   /** Leases the next visible task, or empty if none. Never blocks. */
   Optional<Task> poll(String queue, Duration lease);
 
+  /** Unacked tasks: waiting, leased or backing off. */
+  int depth(String queue);
+
   /** Extends a lease. @throws LeaseExpiredException if the lease already lapsed or the token is unknown */
   void heartbeat(String queue, String token, Duration extend);
 

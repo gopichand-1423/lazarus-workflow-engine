@@ -43,6 +43,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -95,6 +96,7 @@ public final class LazarusServer implements AutoCloseable {
   private final AtomicBoolean closed = new AtomicBoolean();
   private final Map<String, Instant> attemptDeadlines = new ConcurrentHashMap<>(); // lease token -> cut-off
   private final Instant startedAt;
+  private final Metrics metrics = new Metrics();
   private final Thread background;
 
   /**
@@ -136,6 +138,17 @@ public final class LazarusServer implements AutoCloseable {
 
   private Instant now() { return o.clock.now(); }
 
+  /** This server's metrics in the Prometheus text format. */
+  public String renderMetrics() {
+    Map<String, String[]> gauges = new LinkedHashMap<>();
+    gauges.put("lazarus_queue_tasks", new String[] {"Tasks waiting, leased or backing off.",
+        "{queue=\"workflow\"} " + queue.depth(WORKFLOW_QUEUE), "{queue=\"activity\"} " + queue.depth(ACTIVITY_QUEUE)});
+    gauges.put("lazarus_server_fenced", new String[] {"1 once a write was rejected because another server owns the shard.",
+        " " + (stale.get() ? 1 : 0)});
+    gauges.put("lazarus_fencing_token", new String[] {"This server's fencing token.", " " + fence});
+    return metrics.render(gauges);
+  }
+
   private void markStale() {
     if (stale.compareAndSet(false, true)) {
       o.log.accept("fencing token " + fence + " was rejected: another server owns shard " + o.shard
@@ -145,7 +158,16 @@ public final class LazarusServer implements AutoCloseable {
 
   private void append(String wfId, long version, List<Event> events) {
     try {
-      o.store.appendEvents(o.shard, fence, wfId, version, events);
+      long began = System.nanoTime();
+      try {
+        o.store.appendEvents(o.shard, fence, wfId, version, events);
+      } catch (StoreException e) {
+        metrics.appendFailed(e);
+        throw e;
+      } finally {
+        metrics.appendTook(System.nanoTime() - began);
+      }
+      metrics.appended(events);
     } catch (StoreException.StaleFence e) {
       markStale();
       throw e;
@@ -548,6 +570,7 @@ public final class LazarusServer implements AutoCloseable {
               // Poison pill: handed out as often as allowed (workers keep dying on it).
               Outcome oc = recordActivityOutcome(p.workflowId(), p.scheduledEventId(), null, ActivityWorker.EXHAUSTED_MESSAGE);
               if (oc != Outcome.RETRY) {
+                metrics.exhausted();
                 ack(ACTIVITY_QUEUE, t.token());
                 enqueueWorkflowTask(p.workflowId());
               }
@@ -567,6 +590,7 @@ public final class LazarusServer implements AutoCloseable {
           if (p.input() != null) b.setInput(ByteString.copyFrom(p.input()));
           // The store calls took time out of the lease: restart it, capped by the attempt timeout.
           if (!extendLease(t.token())) continue;
+          metrics.attempt(attempt);
           return b.build();
         }
       });

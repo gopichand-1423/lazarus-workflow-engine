@@ -33,6 +33,13 @@ lease by heartbeating (off by default). Starting
 a second server on the same database takes over from the first. Workers must then reach the new one,
 which this repository does not automate (no load balancer or discovery).
 
+### Metrics
+
+`--metrics-port=9464` serves Prometheus metrics at `/metrics` (off by default). It listens on
+127.0.0.1 unless `--metrics-host` says otherwise, and has no authentication. Counters are per server
+process and count only confirmed writes. Worth alerting on: `lazarus_server_fenced == 1`, a rising
+`lazarus_activities_exhausted_total`, and `lazarus_history_append_failures_total{reason="unavailable"}`.
+
 ## Writing a workflow
 
 ```java
@@ -76,7 +83,7 @@ CI (`.github/workflows/ci.yml`) has not been run yet.
 - A replaced server keeps running and can still hand out tasks until one of its writes is rejected.
 - A workflow task that detects non-determinism is only logged by the worker.
 - An exception thrown by workflow code fails the workflow.
-- The attempt timeout is one server-wide setting, not per activity. No metrics or tracing.
+- The attempt timeout is one server-wide setting, not per activity. No tracing or Grafana dashboard.
 
 ## Build notes
 

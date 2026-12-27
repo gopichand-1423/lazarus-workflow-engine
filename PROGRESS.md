@@ -1,7 +1,7 @@
 # Lazarus — Progress
 
 ## Verification baseline (26 Dec 2026)
-- `make test` with PostgreSQL 16: 111/111 pass. Sources: 49 main, 16 test, 34 generated.
+- `make test` with PostgreSQL 16: 114/114 pass. Sources: 49 main, 16 test, 34 generated.
 - `make sim` (2000 seeds): no violations. `make verify` (200 seeds): identical across two runs.
 - `make demo` runs; `ServerMain` was smoke-tested with `kill -9` and takeover on PostgreSQL.
 
@@ -34,9 +34,13 @@ Attempts are persisted in `activity_attempts` (fenced, counted before hand-out) 
 in-memory counters. `Options.attemptTimeout` caps a lease despite heartbeats. Seven safeguards were
 mutation-checked; each removal fails a test. The simulator does not use the new table.
 
+## Metrics
+`server/Metrics` + `MetricsEndpoint`, `ServerMain --metrics-port`. Checked with `promtool check metrics`
+and a live Prometheus 2.45 scrape (not part of `make test`).
+
 ## Roadmap (order chosen 26 Dec)
 1. Simulator test gaps (done). 2. CI (written, first run pending). 3. Per-attempt timeouts and persisted
-delivery counts (done). 4. Prometheus, then OpenTelemetry. 5. Toxiproxy. 6. Multiple shards, TLS/auth, kind.
+delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 5. Toxiproxy. 6. Multiple shards, TLS/auth, kind.
 
 ## Known issues
 1. After a takeover, a last attempt has only one lease period to report (heartbeats cannot renew it on
@@ -49,7 +53,7 @@ delivery counts (done). 4. Prometheus, then OpenTelemetry. 5. Toxiproxy. 6. Mult
 6. e2e tests use wall-clock timing.
 
 ## Not implemented
-docker-compose, Prometheus/Grafana, OpenTelemetry, Toxiproxy, kind, multiple shards, TLS/auth,
+docker-compose, Grafana, OpenTelemetry, Toxiproxy, kind, multiple shards, TLS/auth,
 per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.
 
 ## Environment

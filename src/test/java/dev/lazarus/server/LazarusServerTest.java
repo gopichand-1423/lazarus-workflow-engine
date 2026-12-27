@@ -33,6 +33,10 @@ import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.NettyServerBuilder;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -103,6 +107,8 @@ class LazarusServerTest {
   private final List<AutoCloseable> closer = new ArrayList<>();
   private LazarusClient client;
 
+  private LazarusServer server;
+
   private void serve(Store store, Consumer<LazarusServer.Options> tune) throws Exception {
     LazarusServer.Options o = new LazarusServer.Options();
     o.store = store;
@@ -112,6 +118,7 @@ class LazarusServerTest {
     o.activityLease = Duration.ofMillis(300);
     if (tune != null) tune.accept(o);
     LazarusServer core = new LazarusServer(o);
+    server = core;
     NettyServerBuilder b = NettyServerBuilder.forPort(0);
     core.register(b);
     Server grpc = b.build().start();
@@ -230,6 +237,71 @@ class LazarusServerTest {
     StatusRuntimeException e = assertThrows(StatusRuntimeException.class,
         () -> client.worker.recordActivityHeartbeat(HeartbeatRequest.newBuilder().setToken(old).build()));
     assertEquals(Status.Code.NOT_FOUND, e.getStatus().getCode());
+  }
+
+  private double metric(String series) {
+    return server.renderMetrics().lines().filter(l -> l.startsWith(series + " "))
+        .mapToDouble(l -> Double.parseDouble(l.substring(series.length() + 1))).findFirst().orElseThrow();
+  }
+
+  @Test void metricsCountWhatHappened() throws Exception {
+    serve(new MemoryStore(), null);
+    assertEquals(0, metric("lazarus_workflows_started_total"));
+    workflowWorker((ctx, in) -> {
+      ctx.newTimer(Duration.ofMillis(20)).get(ctx);
+      return ctx.executeActivity("Work", in).get(ctx);
+    });
+    activityRunner();
+    start("w");
+    awaitCompleted("w");
+    assertEquals(1, metric("lazarus_workflows_started_total"));
+    assertEquals(1, metric("lazarus_workflows_closed_total{status=\"completed\"}"));
+    assertEquals(0, metric("lazarus_workflows_closed_total{status=\"failed\"}"));
+    assertEquals(1, metric("lazarus_timers_fired_total"));
+    assertEquals(1, metric("lazarus_activities_scheduled_total"));
+    assertEquals(1, metric("lazarus_activities_closed_total{status=\"completed\"}"));
+    assertEquals(1, metric("lazarus_activity_attempts_total"));
+    assertEquals(0, metric("lazarus_activity_reattempts_total"));
+    double appends = metric("lazarus_history_append_duration_seconds_count");
+    assertEquals(appends, metric("lazarus_history_append_duration_seconds_bucket{le=\"+Inf\"}"));
+    assertTrue(appends >= 4, "appends: " + appends);
+    assertEquals(0, metric("lazarus_queue_tasks{queue=\"activity\"}"));
+    assertEquals(0, metric("lazarus_server_fenced"));
+  }
+
+  @Test void metricsShowExhaustionAndAFencedServer() throws Exception {
+    MemoryStore store = new MemoryStore();
+    serve(store, o -> {
+      o.defaultMaxAttempts = 2;
+      o.activityLease = Duration.ofMillis(150);
+    });
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    pollActivity(POLL);
+    pollActivity(POLL);
+    for (long end = System.nanoTime() + 5_000_000_000L; metric("lazarus_activities_exhausted_total") == 0; ) {
+      assertTrue(System.nanoTime() < end);
+      client.worker.pollActivityTask(POLL);
+    }
+    assertEquals(2, metric("lazarus_activity_attempts_total"));
+    assertEquals(1, metric("lazarus_activity_reattempts_total"));
+    store.acquireFence(0, "someone-else");
+    assertThrows(StatusRuntimeException.class, () -> start("x"));
+    assertEquals(1, metric("lazarus_server_fenced"));
+    assertEquals(1, metric("lazarus_history_append_failures_total{reason=\"stale_fence\"}"));
+  }
+
+  @Test void metricsAreServedOverHttp() throws Exception {
+    serve(new MemoryStore(), null);
+    MetricsEndpoint endpoint = MetricsEndpoint.bind("127.0.0.1", 0).serve(server);
+    closer.add(endpoint);
+    HttpClient http = HttpClient.newHttpClient();
+    String base = "http://127.0.0.1:" + endpoint.port();
+    HttpResponse<String> ok = http.send(HttpRequest.newBuilder(URI.create(base + "/metrics")).build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, ok.statusCode());
+    assertEquals("text/plain; version=0.0.4; charset=utf-8", ok.headers().firstValue("content-type").orElseThrow());
+    assertTrue(ok.body().contains("# TYPE lazarus_fencing_token gauge\nlazarus_fencing_token 1\n"), ok.body());
+    assertEquals(404, http.send(HttpRequest.newBuilder(URI.create(base + "/metricsx")).build(), HttpResponse.BodyHandlers.discarding()).statusCode());
   }
 
   private static final PollRequest POLL = PollRequest.newBuilder().setWorkerId("p").build();

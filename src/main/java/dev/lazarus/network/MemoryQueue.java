@@ -86,6 +86,8 @@ public final class MemoryQueue implements TaskQueue {
     return null;
   }
 
+  @Override public synchronized int depth(String queue) { return q(queue).size(); }
+
   @Override public synchronized void heartbeat(String queue, String token, Duration extend) {
     T t = find(queue, token);
     Instant now = clock.now();

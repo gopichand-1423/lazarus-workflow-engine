@@ -1,6 +1,7 @@
 package dev.lazarus.cli;
 
 import dev.lazarus.server.LazarusServer;
+import dev.lazarus.server.MetricsEndpoint;
 import dev.lazarus.storage.PostgresStore;
 import io.grpc.Server;
 import io.grpc.netty.NettyServerBuilder;
@@ -18,18 +19,22 @@ public final class ServerMain {
   private ServerMain() {}
 
   private static final String USAGE = "usage: ServerMain --pg-url=jdbc:postgresql://... [--port=7233] [--migrate]\n"
-      + "       [--activity-attempt-timeout=SECONDS]";
+      + "       [--activity-attempt-timeout=SECONDS] [--metrics-port=N [--metrics-host=127.0.0.1]]";
 
   public static void main(String[] args) throws Exception {
     int port = 7233;
     String pgUrl = null;
     boolean migrate = false;
     Duration attemptTimeout = null;
+    int metricsPort = 0;
+    String metricsHost = "127.0.0.1";
     for (String a : args) {
       if (a.startsWith("--port=")) port = parsePort(a.substring("--port=".length()));
       else if (a.startsWith("--pg-url=")) pgUrl = a.substring("--pg-url=".length());
       else if (a.equals("--migrate")) migrate = true;
       else if (a.startsWith("--activity-attempt-timeout=")) attemptTimeout = parseSeconds(a.substring("--activity-attempt-timeout=".length()));
+      else if (a.startsWith("--metrics-port=")) metricsPort = parsePort(a.substring("--metrics-port=".length()));
+      else if (a.startsWith("--metrics-host=")) metricsHost = a.substring("--metrics-host=".length());
       else usage("unknown flag: " + a);
     }
     if (pgUrl == null || pgUrl.isBlank()) usage("--pg-url is required");
@@ -41,6 +46,17 @@ public final class ServerMain {
     } catch (IOException e) {
       System.err.println("cannot listen on port " + port + ": " + e.getMessage());
       System.exit(1);
+    }
+
+    // Bound before the shard is taken, for the same reason.
+    MetricsEndpoint endpoint = null;
+    if (metricsPort != 0) {
+      try {
+        endpoint = MetricsEndpoint.bind(metricsHost, metricsPort);
+      } catch (IOException e) {
+        System.err.println("cannot serve metrics on " + metricsHost + ":" + metricsPort + ": " + e.getMessage());
+        System.exit(1);
+      }
     }
 
     PostgresStore store = new PostgresStore(pgUrl);
@@ -65,6 +81,10 @@ public final class ServerMain {
     core.register(builder);
     Server grpc = builder.build().start();
     log("listening on port " + grpc.getPort() + " (plaintext, no authentication)");
+    if (endpoint != null) {
+      endpoint.serve(core);
+      log("metrics on http://" + metricsHost + ":" + endpoint.port() + "/metrics");
+    }
 
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
       core.close();
