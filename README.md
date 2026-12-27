@@ -64,12 +64,25 @@ make verify    # 200 seeds, each run twice, results must be identical
 make simrun ARGS="--seed=7"
 ```
 
+The network fault tests also need Toxiproxy, and are skipped without it:
+
+```sh
+sh scripts/toxiproxy.sh &        # downloads a pinned release on first use
+LAZARUS_TOXIPROXY_URL=http://127.0.0.1:8474 make test
+```
+
 **The tests drop the Lazarus tables in that database.** Never point `LAZARUS_PG_URL` at data you want.
 
 The simulator drives the engine with its own in-process driver. It does **not** exercise
 `LazarusServer` or gRPC; those are covered by the e2e and server tests only.
 
 CI (`.github/workflows/ci.yml`) has not been run yet.
+
+## Network timeouts
+
+Database: 10 s to connect and 30 s for a reply (override with `connectTimeout` and `socketTimeout` in the
+URL). A session idle in a transaction for 10 s is ended, so a cut-off server cannot keep the shard locked.
+Client: 30 s per call, and a silent connection is dropped by keepalive.
 
 ## Limitations
 

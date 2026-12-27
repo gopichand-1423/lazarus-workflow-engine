@@ -18,7 +18,12 @@ jobs:
       - name: Tools the bare image lacks
         run: apt-get update && apt-get install -y ca-certificates curl make
       - run: sh scripts/setup-dev-env.sh
-      - run: make test
+      - name: Start the proxy for the network fault tests
+        run: |
+          sh scripts/toxiproxy.sh >/tmp/proxy.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8474/version && exit 0; sleep 1; done
+          cat /tmp/proxy.log; exit 1
+      - run: LAZARUS_TOXIPROXY_URL=http://127.0.0.1:8474 make test
       - run: make sim
       - name: Delivery limits (checked only with duplication off)
         run: make simrun ARGS="--seeds=2000 --net-dup=0 --worker-crash=0.5"

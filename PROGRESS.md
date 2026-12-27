@@ -38,9 +38,15 @@ mutation-checked; each removal fails a test. The simulator does not use the new 
 `server/Metrics` + `MetricsEndpoint`, `ServerMain --metrics-port`. Checked with `promtool check metrics`
 and a live Prometheus 2.45 scrape (not part of `make test`).
 
+## Network faults (item 5)
+`src/test/java/dev/lazarus/chaos` (needs `LAZARUS_TOXIPROXY_URL`). Found and fixed: no database timeouts;
+a pool waiter stuck for good; a partitioned server's open transaction blocking takeover; no client
+deadline; dead gRPC connections reused. The server has no keepalive of its own towards clients. The storm
+test checks liveness: its fault schedule is seeded, thread timing is not.
+
 ## Roadmap (order chosen 26 Dec)
 1. Simulator test gaps (done). 2. CI (written, first run pending). 3. Per-attempt timeouts and persisted
-delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 5. Toxiproxy. 6. Multiple shards, TLS/auth, kind.
+delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 5. Toxiproxy (done). 6. Multiple shards, TLS/auth, kind.
 
 ## Known issues
 1. After a takeover, a last attempt has only one lease period to report (heartbeats cannot renew it on
@@ -53,7 +59,7 @@ delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 
 6. e2e tests use wall-clock timing.
 
 ## Not implemented
-docker-compose, Grafana, OpenTelemetry, Toxiproxy, kind, multiple shards, TLS/auth,
+docker-compose, Grafana, OpenTelemetry, kind, multiple shards, TLS/auth,
 per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.
 
 ## Environment

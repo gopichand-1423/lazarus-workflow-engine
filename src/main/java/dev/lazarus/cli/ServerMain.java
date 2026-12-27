@@ -78,6 +78,7 @@ public final class ServerMain {
     o.log = ServerMain::log;
     LazarusServer core = new LazarusServer(o);
     NettyServerBuilder builder = NettyServerBuilder.forPort(port);
+    builder.permitKeepAliveTime(10, TimeUnit.SECONDS); // clients ping a silent connection after 20 s
     core.register(builder);
     Server grpc = builder.build().start();
     log("listening on port " + grpc.getPort() + " (plaintext, no authentication)");

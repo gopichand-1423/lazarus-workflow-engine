@@ -9,6 +9,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Properties;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -69,13 +72,18 @@ public final class PostgresStore implements Store, AutoCloseable {
 
   private final String url;
   private final BlockingQueue<Connection> idle;
-  private final int maxConnections;
-  private int opened;
+  private final Semaphore permits; // one per connection in use, so a discarded one always frees a place
+
+  // Without these, a network that goes silent blocks a caller for ever. Parameters in the URL win.
+  private static final int CONNECT_TIMEOUT_SECONDS = 10;
+  private static final int SOCKET_TIMEOUT_SECONDS = 30;
+  /** The database ends a session this long idle inside a transaction, freeing a cut-off server's locks. */
+  private static final int IDLE_IN_TRANSACTION_SECONDS = 10;
 
   /** @param url a JDBC URL including credentials, e.g. jdbc:postgresql://127.0.0.1:5432/db?user=u&amp;password=p */
   public PostgresStore(String url, int maxConnections) {
     this.url = url;
-    this.maxConnections = maxConnections;
+    this.permits = new Semaphore(maxConnections, true);
     this.idle = new ArrayBlockingQueue<>(maxConnections);
   }
 
@@ -84,55 +92,65 @@ public final class PostgresStore implements Store, AutoCloseable {
   // ------------------------------------------------------------ pool
 
   private Connection borrow() throws SQLException {
-    Connection c = idle.poll();
-    while (c != null) {
-      if (!c.isClosed() && c.isValid(1)) return c;
-      discard(c);
-      c = idle.poll();
-    }
-    synchronized (this) {
-      if (opened < maxConnections) {
-        opened++;
-        try {
-          Connection fresh = DriverManager.getConnection(url);
-          fresh.setAutoCommit(false);
-          return fresh;
-        } catch (SQLException e) {
-          opened--;
-          throw e;
-        }
-      }
-    }
     try {
-      return idle.take();
+      if (!permits.tryAcquire(SOCKET_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        throw new SQLException("no database connection became free");
+      }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new SQLException("interrupted waiting for a connection", e);
+    }
+    boolean borrowed = false;
+    try {
+      for (Connection c = idle.poll(); c != null; c = idle.poll()) {
+        if (!c.isClosed() && c.isValid(1)) {
+          borrowed = true;
+          return c;
+        }
+        close(c);
+      }
+      Connection fresh = open();
+      borrowed = true;
+      return fresh;
+    } finally {
+      if (!borrowed) permits.release();
+    }
+  }
+
+  private Connection open() throws SQLException {
+    Properties p = new Properties();
+    p.setProperty("connectTimeout", Integer.toString(CONNECT_TIMEOUT_SECONDS));
+    p.setProperty("socketTimeout", Integer.toString(SOCKET_TIMEOUT_SECONDS));
+    p.setProperty("tcpKeepAlive", "true");
+    Connection c = DriverManager.getConnection(url, p);
+    try (Statement st = c.createStatement()) {
+      st.execute("SET idle_in_transaction_session_timeout = '" + IDLE_IN_TRANSACTION_SECONDS + "s'");
+      c.setAutoCommit(false);
+      return c;
+    } catch (SQLException e) {
+      close(c);
+      throw e;
     }
   }
 
   private void release(Connection c) {
     try {
-      if (c.isClosed()) { discard(c); return; }
+      if (c.isClosed()) return;
       c.rollback(); // never hand back a connection with an open transaction
+      if (!idle.offer(c)) close(c);
     } catch (SQLException e) {
-      discard(c);
-      return;
+      close(c);
+    } finally {
+      permits.release();
     }
-    if (!idle.offer(c)) discard(c);
   }
 
-  private synchronized void discard(Connection c) {
-    opened--;
+  private static void close(Connection c) {
     try { c.close(); } catch (SQLException ignored) { /* already broken */ }
   }
 
-  @Override public synchronized void close() {
-    for (Connection c : idle) {
-      try { c.close(); } catch (SQLException ignored) { /* closing anyway */ }
-    }
-    idle.clear();
-    opened = 0;
+  @Override public void close() {
+    for (Connection c = idle.poll(); c != null; c = idle.poll()) close(c);
   }
 
   /** Runs {@code work} in one transaction; any SQLException becomes Unavailable (outcome possibly unknown). */

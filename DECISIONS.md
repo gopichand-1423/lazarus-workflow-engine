@@ -66,3 +66,5 @@
 - A new server waits one activity lease before failing an activity whose attempts are used up.
 - A failure report counts only from the current lease holder; a success is accepted from any attempt.
 - The attempt timeout is server-wide; a per-activity one would change the history format.
+- Database and client calls are time-bounded. `idle_in_transaction_session_timeout` is what protects
+  takeover: timeouts in a partitioned server cannot release locks it holds in the database.

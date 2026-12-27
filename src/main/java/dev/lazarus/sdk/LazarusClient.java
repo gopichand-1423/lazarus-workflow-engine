@@ -2,8 +2,14 @@ package dev.lazarus.sdk;
 
 import dev.lazarus.api.FrontendGrpc;
 import dev.lazarus.api.WorkerServiceGrpc;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
+import io.grpc.MethodDescriptor;
 import io.grpc.netty.NettyChannelBuilder;
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
 /** A connection to a Lazarus server (plaintext; put TLS in front for production). */
@@ -20,8 +26,20 @@ public final class LazarusClient implements AutoCloseable {
     this.worker = WorkerServiceGrpc.newBlockingStub(channel);
   }
 
+  /** No call waits longer than this for an answer. It must exceed the server's long-poll wait. */
+  private static final Duration CALL_DEADLINE = Duration.ofSeconds(30);
+
   public static LazarusClient connect(String host, int port) {
-    return new LazarusClient(NettyChannelBuilder.forAddress(host, port).usePlaintext().build());
+    return new LazarusClient(NettyChannelBuilder.forAddress(host, port).usePlaintext()
+        // A connection that has gone silent is closed, so later calls use a new one.
+        .keepAliveTime(20, TimeUnit.SECONDS).keepAliveTimeout(10, TimeUnit.SECONDS)
+        .intercept(new ClientInterceptor() {
+          @Override public <Q, R> ClientCall<Q, R> interceptCall(MethodDescriptor<Q, R> method, CallOptions call, Channel next) {
+            if (call.getDeadline() == null) call = call.withDeadlineAfter(CALL_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
+            return next.newCall(method, call);
+          }
+        })
+        .build());
   }
 
   @Override public void close() {
