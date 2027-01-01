@@ -154,7 +154,7 @@ public final class PostgresStore implements Store, AutoCloseable {
       if (c.isClosed()) return;
       c.rollback(); // never hand back a connection with an open transaction
       if (!idle.offer(c)) close(c);
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException | AssertionError e) {
       close(c);
     } finally {
       permits.release();
@@ -162,7 +162,16 @@ public final class PostgresStore implements Store, AutoCloseable {
   }
 
   private static void close(Connection c) {
-    try { c.close(); } catch (SQLException ignored) { /* already broken */ }
+    try { c.close(); } catch (SQLException | RuntimeException | AssertionError ignored) { /* already broken */ }
+  }
+
+  /** A driver assertion during I/O means the connection cannot safely return to the pool. */
+  private void discard(Connection c) {
+    try {
+      close(c);
+    } finally {
+      permits.release();
+    }
   }
 
   @Override public void close() {
@@ -179,6 +188,12 @@ public final class PostgresStore implements Store, AutoCloseable {
       return out;
     } catch (SQLException e) {
       throw new StoreException.Unavailable(e.getMessage(), e);
+    } catch (AssertionError e) {
+      if (c != null) {
+        discard(c);
+        c = null;
+      }
+      throw new StoreException.Unavailable("PostgreSQL driver failed during store operation", e);
     } finally {
       if (c != null) release(c);
     }
@@ -292,6 +307,12 @@ public final class PostgresStore implements Store, AutoCloseable {
       throw e;
     } catch (SQLException e) {
       throw new StoreException.Unavailable(e.getMessage(), e);
+    } catch (AssertionError e) {
+      if (c != null) {
+        discard(c);
+        c = null;
+      }
+      throw new StoreException.Unavailable("PostgreSQL driver failed during history append", e);
     } finally {
       if (c != null) release(c); // rolls back anything uncommitted, releasing the row locks
     }
@@ -346,9 +367,8 @@ public final class PostgresStore implements Store, AutoCloseable {
         ps.setLong(2, ev.eventId());
         ps.setString(3, ev.type().name());
         ps.setString(4, EventCodec.toJson(ev));
-        ps.addBatch();
+        ps.executeUpdate();
       }
-      ps.executeBatch();
     }
     try (PreparedStatement ps = c.prepareStatement("UPDATE workflows SET version = ?, closed = ? WHERE workflow_id = ?")) {
       ps.setLong(1, expectedVersion + events.size());
@@ -377,26 +397,23 @@ public final class PostgresStore implements Store, AutoCloseable {
           if (scheduledId == 0) continue;
           ps.setString(1, workflowId);
           ps.setLong(2, scheduledId);
-          ps.addBatch();
+          ps.executeUpdate();
         }
-        ps.executeBatch();
       }
       try (PreparedStatement add = c.prepareStatement("INSERT INTO unresolved_activities (shard_id, workflow_id, scheduled_event_id, data) VALUES (?, ?, ?, ?::jsonb) ON CONFLICT DO NOTHING");
            PreparedStatement remove = c.prepareStatement("DELETE FROM unresolved_activities WHERE workflow_id = ? AND scheduled_event_id = ?")) {
         for (Event event : events) {
           if (event.type() == EventType.ACTIVITY_SCHEDULED) {
-            add.setInt(1, shard); add.setString(2, workflowId); add.setLong(3, event.eventId()); add.setString(4, EventCodec.toJson(event)); add.addBatch();
+            add.setInt(1, shard); add.setString(2, workflowId); add.setLong(3, event.eventId()); add.setString(4, EventCodec.toJson(event)); add.executeUpdate();
           } else {
             long scheduledId = switch (event.type()) {
               case ACTIVITY_COMPLETED -> event.activityCompleted().scheduledEventId();
               case ACTIVITY_FAILED -> event.activityFailed().scheduledEventId();
               default -> 0;
             };
-            if (scheduledId != 0) { remove.setString(1, workflowId); remove.setLong(2, scheduledId); remove.addBatch(); }
+            if (scheduledId != 0) { remove.setString(1, workflowId); remove.setLong(2, scheduledId); remove.executeUpdate(); }
           }
         }
-        add.executeBatch();
-        remove.executeBatch();
       }
     }
   }
