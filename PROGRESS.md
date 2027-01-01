@@ -1,5 +1,13 @@
 # Lazarus — Progress
 
+## Maven verification (1 Jan 2027)
+- Full Maven suite: 141 passed, 0 failed, 0 skipped on Java 25 with PostgreSQL 16 (`track_commit_timestamp=on`) and Toxiproxy.
+- Includes `PostgresSimulationTest`, `PostgresConcurrencyTest`, `NetworkFaultTest`, `SecurityTest`, `ShardingTest`, and `ReplayPropertyTest`.
+- `pom.xml` targets Java 21 using `maven.compiler.release`; this configuration compiled and passed on Java 25.
+- Offline workspace recheck: 101 passed, 0 failed, 32 skipped because PostgreSQL and Toxiproxy were not listening here; the unit, DST, E2E, security, sharding, and replay-property tests passed.
+- gRPC 1.41.3 pins transitive Netty 4.1.52.Final, which emits the Java 25 `sun.misc.Unsafe` deprecation warning. No dependency upgrade was made in this hardening step.
+- GitHub Actions' Maven job now starts PostgreSQL and Toxiproxy before `mvn verify`. The workflow is configured for push and pull request events; its current run has not yet been observed.
+
 ## Verification baseline (30 Dec 2026)
 - `make test` with PostgreSQL 16: 134 pass, 7 network tests skipped; those 7 pass when run with Toxiproxy.
   Sources: 54 main, 21 test, 34 generated.

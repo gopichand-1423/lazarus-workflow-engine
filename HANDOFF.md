@@ -6,20 +6,20 @@ tarball is the whole project. If you do NOT see the attachment, stop and ask for
 First steps:
 1. tar -xzf lazarus-java-wip-*.tar.gz && cd lazarus-java
 2. Read CLAUDE.md, PROGRESS.md, DECISIONS.md, ARCHITECTURE.md, README.md.
-3. sh scripts/setup-dev-env.sh   (root, Ubuntu 24.04)
+3. Use Maven with Java 21 or newer (the POM compiles with `--release 21`). For local tests, ensure PostgreSQL 16 has `track_commit_timestamp=on` and start Toxiproxy.
 4. Run the suite and report BEFORE changing code:
    pg_ctlcluster 16 main start; sleep 3
    export LAZARUS_PG_URL='jdbc:postgresql://127.0.0.1:5432/lazarus?user=lazarus&password=lazarus'
-   make test                      (expect 134 pass, 7 network tests skipped)
    sh scripts/toxiproxy.sh & sleep 3
-   LAZARUS_TOXIPROXY_URL=http://127.0.0.1:8474 make test-one SELECT="--select-package=dev.lazarus.chaos"   (7 pass)
-   Run these as separate commands: together they exceed the 300 s command limit.
+   export LAZARUS_TOXIPROXY_URL='http://127.0.0.1:8474'
+   mvn -B verify                 (latest verified result: 141 pass, 0 failures, 0 skipped)
+   The Maven job in `.github/workflows/ci.yml` provisions both services and runs this suite.
 
 Where things stand: poison bug fixed; ServerMain, Demo, README, pom, CI, persisted attempt counts,
 Prometheus metrics, network fault tests, TLS + shared token and fixed-assignment sharding are done.
-Both CI jobs passed on the version BEFORE TLS and sharding; those two have never run in CI.
+The full Maven suite passed locally on Java 25 with PostgreSQL 16 and Toxiproxy on 1 Jan 2027.
 
-Open: run CI on the current code. kind/Kubernetes needs Docker (not in the sandbox). OpenTelemetry has no
+Open: observe the updated CI workflow on the current code. kind/Kubernetes needs Docker (not in the sandbox). OpenTelemetry has no
 distro package. Ask me before starting new roadmap work, with options.
 
 Rules:
