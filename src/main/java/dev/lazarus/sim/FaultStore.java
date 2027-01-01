@@ -36,8 +36,12 @@ final class FaultStore implements Store, StoreTestHooks {
   }
 
   @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    return recordAttempt(shard, fence, workflowId, scheduledEventId, null);
+  }
+
+  @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId, String leaseToken) {
     if (sf.shouldFail("attempt")) throw new StoreException.Unavailable("injected");
-    int n = inner.recordAttempt(shard, fence, workflowId, scheduledEventId);
+    int n = inner.recordAttempt(shard, fence, workflowId, scheduledEventId, leaseToken);
     if (sf.shouldFailAfterCommit("attempt")) throw new StoreException.Unavailable("injected: committed, ack lost");
     return n;
   }
@@ -47,6 +51,10 @@ final class FaultStore implements Store, StoreTestHooks {
   @Override public int attemptCount(String workflowId, long scheduledEventId) {
     if (sf.shouldFail("attempt_count")) throw new StoreException.Unavailable("injected");
     return inner.attemptCount(workflowId, scheduledEventId);
+  }
+
+  @Override public boolean isCurrentAttempt(String workflowId, long scheduledEventId, String leaseToken) {
+    return inner.isCurrentAttempt(workflowId, scheduledEventId, leaseToken);
   }
 
   @Override public List<Event> getHistory(String workflowId) {

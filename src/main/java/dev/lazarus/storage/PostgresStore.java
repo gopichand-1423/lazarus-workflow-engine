@@ -35,8 +35,10 @@ public final class PostgresStore implements Store, AutoCloseable {
           workflow_id        text    NOT NULL,
           scheduled_event_id bigint  NOT NULL,
           attempts           integer NOT NULL CHECK (attempts > 0),
+          attempt_token      text,
           PRIMARY KEY (workflow_id, scheduled_event_id)
       );
+      ALTER TABLE activity_attempts ADD COLUMN IF NOT EXISTS attempt_token text;
       """;
 
   private static final String CLUSTER_TABLE = """
@@ -336,9 +338,35 @@ public final class PostgresStore implements Store, AutoCloseable {
       ps.setString(3, workflowId);
       ps.executeUpdate();
     }
+    if (events.get(events.size() - 1).type().isTerminal()) {
+      try (PreparedStatement ps = c.prepareStatement("DELETE FROM activity_attempts WHERE workflow_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.executeUpdate();
+      }
+    } else {
+      try (PreparedStatement ps = c.prepareStatement(
+          "DELETE FROM activity_attempts WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        for (Event event : events) {
+          long scheduledId = switch (event.type()) {
+            case ACTIVITY_COMPLETED -> event.activityCompleted().scheduledEventId();
+            case ACTIVITY_FAILED -> event.activityFailed().scheduledEventId();
+            default -> 0;
+          };
+          if (scheduledId == 0) continue;
+          ps.setString(1, workflowId);
+          ps.setLong(2, scheduledId);
+          ps.addBatch();
+        }
+        ps.executeBatch();
+      }
+    }
   }
 
   @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    return recordAttempt(shard, fence, workflowId, scheduledEventId, null);
+  }
+
+  @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId, String leaseToken) {
     return tx(c -> {
       // FOR SHARE for the same reason as in appendEvents: a takeover must wait for us.
       try (PreparedStatement ps = c.prepareStatement("SELECT epoch FROM shards WHERE shard_id = ? FOR SHARE")) {
@@ -347,11 +375,22 @@ public final class PostgresStore implements Store, AutoCloseable {
           if (!rs.next() || fence < rs.getLong(1)) throw new StoreException.StaleFence();
         }
       }
+      try (PreparedStatement ps = c.prepareStatement("SELECT shard_id, closed FROM workflows WHERE workflow_id = ? FOR UPDATE")) {
+        ps.setString(1, workflowId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            if (rs.getInt(1) != shard) throw new StoreException.ShardMismatch();
+            if (rs.getBoolean(2)) throw new StoreException.WorkflowClosed();
+          }
+        }
+      }
       try (PreparedStatement ps = c.prepareStatement(
-          "INSERT INTO activity_attempts (workflow_id, scheduled_event_id, attempts) VALUES (?, ?, 1) "
-              + "ON CONFLICT (workflow_id, scheduled_event_id) DO UPDATE SET attempts = activity_attempts.attempts + 1 RETURNING attempts")) {
+          "INSERT INTO activity_attempts (workflow_id, scheduled_event_id, attempts, attempt_token) VALUES (?, ?, 1, ?) "
+              + "ON CONFLICT (workflow_id, scheduled_event_id) DO UPDATE SET attempts = activity_attempts.attempts + 1, "
+              + "attempt_token = EXCLUDED.attempt_token RETURNING attempts")) {
         ps.setString(1, workflowId);
         ps.setLong(2, scheduledEventId);
+        ps.setString(3, leaseToken);
         try (ResultSet rs = ps.executeQuery()) {
           rs.next();
           return rs.getInt(1);
@@ -366,6 +405,18 @@ public final class PostgresStore implements Store, AutoCloseable {
         ps.setString(1, workflowId);
         ps.setLong(2, scheduledEventId);
         try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getInt(1) : 0; }
+      }
+    });
+  }
+
+  @Override public boolean isCurrentAttempt(String workflowId, long scheduledEventId, String leaseToken) {
+    if (leaseToken == null) return false;
+    return tx(c -> {
+      try (PreparedStatement ps = c.prepareStatement(
+          "SELECT attempt_token FROM activity_attempts WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.setLong(2, scheduledEventId);
+        try (ResultSet rs = ps.executeQuery()) { return rs.next() && leaseToken.equals(rs.getString(1)); }
       }
     });
   }

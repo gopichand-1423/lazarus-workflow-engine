@@ -91,6 +91,31 @@ class PostgresConcurrencyTest {
     }
   }
 
+  /** An attempt cannot race behind terminal cleanup and recreate a row for a closed workflow. */
+  @Test void attemptWriteWaitsForWorkflowClosure() throws Exception {
+    try (PostgresStore s = PostgresTestSupport.fresh();
+        Connection closure = DriverManager.getConnection(System.getenv("LAZARUS_PG_URL"));
+        Statement st = closure.createStatement();
+        ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      long fence = s.acquireFence(0, "owner");
+      s.appendEvents(0, fence, "w", 0, List.of(started("w")));
+
+      closure.setAutoCommit(false);
+      try (var lock = st.executeQuery("SELECT workflow_id FROM workflows WHERE workflow_id = 'w' FOR UPDATE")) {
+        assertTrue(lock.next());
+      }
+      Future<Integer> write = pool.submit(() -> s.recordAttempt(0, fence, "w", 2));
+      assertThrows(TimeoutException.class, () -> write.get(500, TimeUnit.MILLISECONDS),
+          "attempt count did not serialize with workflow closure");
+      st.executeUpdate("UPDATE workflows SET closed = true WHERE workflow_id = 'w'");
+      closure.commit();
+
+      ExecutionException e = assertThrows(ExecutionException.class, () -> write.get(10, TimeUnit.SECONDS));
+      assertTrue(e.getCause() instanceof StoreException.WorkflowClosed, String.valueOf(e.getCause()));
+      assertEquals(0, s.attemptCount("w", 2));
+    }
+  }
+
   @Test void migrateUpgradesAnOlderSchemaAndKeepsItsData() throws Exception {
     try (PostgresStore s = PostgresTestSupport.fresh();
         Connection c = DriverManager.getConnection(System.getenv("LAZARUS_PG_URL"));

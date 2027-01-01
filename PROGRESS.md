@@ -1,5 +1,12 @@
 # Lazarus — Progress
 
+## Hardening Step 2A (1 Jan 2027)
+- Attempt-count cleanup is implemented in both stores: activity outcomes delete that activity's count and workflow terminal events clear remaining counts in the same append operation. Attempt writes are checked against the workflow's shard and closed state; Postgres serializes them with terminal appends.
+- Dispatch checks the durable shard fence after dequeuing and before returning a task. A stale shard is marked lost and its local queued task is acked; a failed ownership read nacks the task and returns the store error.
+- Takeover attempt numbers continue from the shared counter, and the exhausted-attempt grace starts on the replacement server's first observation. The latest persisted lease token allows the replacement to accept that attempt's failure report and rejects reports from superseded attempts.
+- Offline full-suite result: 146 discovered, 109 passed, 0 failed, 37 skipped. PostgreSQL was unavailable (30 tests skipped) and Toxiproxy was unavailable (7 skipped). The focused MemoryStore/E2E/server run passed 46/46.
+- Mutation checks caught and reverted regressions for MemoryStore activity cleanup, dispatch-time fence refresh, takeover grace, superseded-token validation, and latest-token storage. The PostgreSQL contract/concurrency tests compile but were skipped because this workspace has no PostgreSQL service configured.
+
 ## Maven verification (1 Jan 2027)
 - Full Maven suite: 141 passed, 0 failed, 0 skipped on Java 25 with PostgreSQL 16 (`track_commit_timestamp=on`) and Toxiproxy.
 - Includes `PostgresSimulationTest`, `PostgresConcurrencyTest`, `NetworkFaultTest`, `SecurityTest`, `ShardingTest`, and `ReplayPropertyTest`.
@@ -74,14 +81,14 @@ Also never built: OpenTelemetry, Grafana dashboard, per-activity timeouts.
 delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 5. Toxiproxy (done). 6. TLS/auth (done, moved ahead), then multiple shards (done), then kind.
 
 ## Known issues
-1. After a takeover, a last attempt has only one lease period to report (heartbeats cannot renew it on
-   the new server). `activity_attempts` rows are never deleted.
+1. An attempt from a fenced old worker can still lose its detailed failure message; the replacement
+   server cannot renew the old queue lease. The replacement grants one full lease period from first
+   observing the exhausted attempt.
 2. The simulator does not exercise `LazarusServer`. Its delivery-limit check is off when network
    duplication is on (a duplicated task has its own count).
-3. A replaced server keeps dispatching until one of its writes is rejected.
-4. Non-determinism in a worker is only logged; a workflow code exception fails the workflow.
-5. `enqueueIfAbsent` and the sweep scan linearly (quadratic with many open activities).
-6. e2e tests use wall-clock timing.
+3. Non-determinism in a worker is only logged; a workflow code exception fails the workflow.
+4. `enqueueIfAbsent` and the sweep scan linearly (quadratic with many open activities).
+5. e2e tests use wall-clock timing.
 
 ## Not implemented
 docker-compose, Grafana, OpenTelemetry, kind, per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.

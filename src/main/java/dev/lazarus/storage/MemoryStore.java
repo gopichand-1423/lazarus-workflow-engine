@@ -15,6 +15,9 @@ import java.util.TreeSet;
  * database does.
  */
 public final class MemoryStore implements Store, StoreTestHooks {
+  private record AttemptKey(String workflowId, long scheduledEventId) {}
+  private record Attempt(int count, String leaseToken) {}
+
   private static final class Wf {
     final int shard;
     final List<Event> events = new ArrayList<>();
@@ -23,7 +26,7 @@ public final class MemoryStore implements Store, StoreTestHooks {
 
   private final Map<String, Wf> workflows = new HashMap<>();
   private final Map<Integer, long[]> shards = new HashMap<>(); // shard -> {epoch}
-  private final Map<String, Integer> attempts = new HashMap<>();
+  private final Map<AttemptKey, Attempt> attempts = new HashMap<>();
   private int shardCount;
   private final StoreFaults faults;
   private boolean noFence;
@@ -69,6 +72,14 @@ public final class MemoryStore implements Store, StoreTestHooks {
       workflows.put(workflowId, wf);
     }
     wf.events.addAll(events);
+    for (Event event : events) {
+      if (event.type() == EventType.ACTIVITY_COMPLETED) {
+        attempts.remove(new AttemptKey(workflowId, event.activityCompleted().scheduledEventId()));
+      } else if (event.type() == EventType.ACTIVITY_FAILED) {
+        attempts.remove(new AttemptKey(workflowId, event.activityFailed().scheduledEventId()));
+      }
+    }
+    if (terminal(wf.events)) attempts.keySet().removeIf(key -> key.workflowId().equals(workflowId));
     if (rec != null && fence < rec[0]) staleCommits++; // only reachable with fencing disabled
 
     if (faults.shouldFailAfterCommit("append")) throw new StoreException.Unavailable("injected: committed, ack lost");
@@ -80,17 +91,32 @@ public final class MemoryStore implements Store, StoreTestHooks {
   }
 
   @Override public synchronized int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    return recordAttempt(shard, fence, workflowId, scheduledEventId, null);
+  }
+
+  @Override public synchronized int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId, String leaseToken) {
     if (faults.shouldFail("attempt")) throw new StoreException.Unavailable("injected");
     long[] rec = shards.get(shard);
     if (!noFence && (rec == null || fence < rec[0])) throw new StoreException.StaleFence();
-    int n = attempts.merge(workflowId + "\n" + scheduledEventId, 1, Integer::sum);
+    Wf wf = workflows.get(workflowId);
+    if (wf != null && wf.shard != shard) throw new StoreException.ShardMismatch();
+    if (wf != null && terminal(wf.events)) throw new StoreException.WorkflowClosed();
+    AttemptKey key = new AttemptKey(workflowId, scheduledEventId);
+    int n = attempts.getOrDefault(key, new Attempt(0, null)).count() + 1;
+    attempts.put(key, new Attempt(n, leaseToken));
     if (faults.shouldFailAfterCommit("attempt")) throw new StoreException.Unavailable("injected: committed, ack lost");
     return n;
   }
 
   @Override public synchronized int attemptCount(String workflowId, long scheduledEventId) {
     if (faults.shouldFail("attempt_count")) throw new StoreException.Unavailable("injected");
-    return attempts.getOrDefault(workflowId + "\n" + scheduledEventId, 0);
+    Attempt attempt = attempts.get(new AttemptKey(workflowId, scheduledEventId));
+    return attempt == null ? 0 : attempt.count();
+  }
+
+  @Override public synchronized boolean isCurrentAttempt(String workflowId, long scheduledEventId, String leaseToken) {
+    Attempt attempt = attempts.get(new AttemptKey(workflowId, scheduledEventId));
+    return leaseToken != null && attempt != null && leaseToken.equals(attempt.leaseToken());
   }
 
   @Override public synchronized List<Event> getHistory(String workflowId) {

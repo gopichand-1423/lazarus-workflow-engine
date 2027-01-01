@@ -1,6 +1,7 @@
 package dev.lazarus.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -77,6 +78,57 @@ public abstract class StoreContract {
     assertThrows(StoreException.StaleFence.class, () -> s.recordAttempt(0, f, "w", 2));
     assertEquals(2, s.attemptCount("w", 2), "a rejected write must not count");
     assertEquals(3, s.recordAttempt(0, g, "w", 2));
+  }
+
+  @Test void latestAttemptTokenSurvivesTakeoverAndSupersedesOlderTokens() {
+    long f = fresh(0);
+    s.appendEvents(0, f, "w", 0, List.of(started(1, "w"), sched(2)));
+    assertEquals(1, s.recordAttempt(0, f, "w", 2, "lease-1"));
+    assertTrue(s.isCurrentAttempt("w", 2, "lease-1"));
+    long next = s.acquireFence(0, "next");
+    assertTrue(s.isCurrentAttempt("w", 2, "lease-1"), "takeover lost the last attempt token");
+
+    assertEquals(2, s.recordAttempt(0, next, "w", 2, "lease-2"));
+    assertFalse(s.isCurrentAttempt("w", 2, "lease-1"), "superseded lease token still identifies the current attempt");
+    assertTrue(s.isCurrentAttempt("w", 2, "lease-2"));
+    s.appendEvents(0, next, "w", 2, List.of(Event.activityFailed(3, T0, new Event.ActivityFailed(2, "failed"))));
+    assertFalse(s.isCurrentAttempt("w", 2, "lease-2"), "resolved activity retained its lease token");
+  }
+
+  @Test void attemptsAreRemovedWithTheirOutcomeAndWorkflowClosure() {
+    long f = fresh(0);
+    s.appendEvents(0, f, "w", 0, List.of(started(1, "w"), sched(2), sched(3)));
+    assertEquals(1, s.recordAttempt(0, f, "w", 2));
+    assertEquals(2, s.recordAttempt(0, f, "w", 2));
+    assertEquals(1, s.recordAttempt(0, f, "w", 3));
+
+    s.appendEvents(0, f, "w", 3, List.of(Event.activityCompleted(4, T0,
+        new Event.ActivityCompleted(2, new byte[] {1}))));
+    assertEquals(0, s.attemptCount("w", 2), "completed activity retained its attempt count");
+    assertEquals(1, s.attemptCount("w", 3), "another activity's count was removed");
+
+    s.appendEvents(0, f, "w", 4, List.of(Event.activityFailed(5, T0, new Event.ActivityFailed(3, "failed"))));
+    assertEquals(0, s.attemptCount("w", 3), "failed activity retained its attempt count");
+
+    s.appendEvents(0, f, "w", 5, List.of(sched(6)));
+    assertEquals(1, s.recordAttempt(0, f, "w", 6));
+    s.appendEvents(0, f, "w", 6, List.of(completed(7)));
+    assertEquals(0, s.attemptCount("w", 6), "terminal workflow retained its pending attempt count");
+  }
+
+  @Test void closedWorkflowCannotGainAnotherAttempt() {
+    long f = fresh(0);
+    s.appendEvents(0, f, "w", 0, List.of(started(1, "w"), completed(2)));
+    assertThrows(StoreException.WorkflowClosed.class, () -> s.recordAttempt(0, f, "w", 3));
+    assertEquals(0, s.attemptCount("w", 3));
+  }
+
+  @Test void attemptWritesStayOnTheirWorkflowShard() {
+    s = newStore();
+    long f0 = s.acquireFence(0, "owner"), f1 = s.acquireFence(1, "owner");
+    s.appendEvents(0, f0, "w", 0, List.of(started(1, "w")));
+    assertThrows(StoreException.ShardMismatch.class, () -> s.recordAttempt(1, f1, "w", 2));
+    assertEquals(0, s.attemptCount("w", 2));
   }
 
   @Test void theFirstShardCountStands() {

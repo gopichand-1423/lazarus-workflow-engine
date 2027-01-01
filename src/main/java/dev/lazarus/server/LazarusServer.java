@@ -73,6 +73,8 @@ import java.util.function.Supplier;
  * recorded order.
  */
 public final class LazarusServer implements AutoCloseable {
+  private record ActivityKey(String workflowId, long scheduledEventId) {}
+
   static final String WORKFLOW_QUEUE = "workflow-tasks";
   static final String ACTIVITY_QUEUE = "activities";
 
@@ -106,7 +108,7 @@ public final class LazarusServer implements AutoCloseable {
   private final TaskQueue queue;
   private final AtomicBoolean closed = new AtomicBoolean();
   private final Map<String, Instant> attemptDeadlines = new ConcurrentHashMap<>(); // lease token -> cut-off
-  private final Instant startedAt;
+  private final Map<ActivityKey, Instant> exhaustionDeadlines = new ConcurrentHashMap<>();
   private final TokenAuth auth;
   private final Metrics metrics = new Metrics();
   private final Thread background;
@@ -129,7 +131,6 @@ public final class LazarusServer implements AutoCloseable {
       fences.put(shard, o.store.acquireFence(shard, o.owner));
       o.log.accept("acquired shard " + shard + " with fencing token " + fences.get(shard));
     }
-    this.startedAt = o.clock.now();
     // Tokens must differ between a server and its replacement: a shard and its fence are never reused.
     // A caller that supplies its own queue must see to that itself.
     this.queue = o.queue != null ? o.queue
@@ -206,6 +207,22 @@ public final class LazarusServer implements AutoCloseable {
 
   private boolean allLost() { return lost.size() == fences.size(); }
 
+  private void forgetExhaustionDeadlines(String wfId, List<Event> events) {
+    if (events.isEmpty()) return;
+    if (events.get(events.size() - 1).type().isTerminal()) {
+      exhaustionDeadlines.keySet().removeIf(key -> key.workflowId().equals(wfId));
+      return;
+    }
+    for (Event event : events) {
+      long scheduledId = switch (event.type()) {
+        case ACTIVITY_COMPLETED -> event.activityCompleted().scheduledEventId();
+        case ACTIVITY_FAILED -> event.activityFailed().scheduledEventId();
+        default -> 0;
+      };
+      if (scheduledId != 0) exhaustionDeadlines.remove(new ActivityKey(wfId, scheduledId));
+    }
+  }
+
   private void append(String wfId, long version, List<Event> events) {
     int shard = shardOf(wfId);
     try {
@@ -219,6 +236,7 @@ public final class LazarusServer implements AutoCloseable {
         metrics.appendTook(System.nanoTime() - began);
       }
       metrics.appended(events);
+      forgetExhaustionDeadlines(wfId, events);
     } catch (StoreException.StaleFence e) {
       markStale(shard);
       throw e;
@@ -426,13 +444,17 @@ public final class LazarusServer implements AutoCloseable {
       } catch (StoreException e) {
         continue;
       }
-      if (terminal(h) || resolved(h).contains(scheduledId)) return Outcome.RECORDED;
+      if (terminal(h) || resolved(h).contains(scheduledId)) {
+        exhaustionDeadlines.remove(new ActivityKey(wfId, scheduledId));
+        return Outcome.RECORDED;
+      }
       long id = h.size() + 1L;
       Event ev = failure != null
           ? Event.activityFailed(id, now(), new Event.ActivityFailed(scheduledId, failure))
           : Event.activityCompleted(id, now(), new Event.ActivityCompleted(scheduledId, result));
       try {
         append(wfId, h.size(), List.of(ev));
+        exhaustionDeadlines.remove(new ActivityKey(wfId, scheduledId));
         return Outcome.RECORDED;
       } catch (StoreException.StaleFence e) {
         return Outcome.RETRY;
@@ -451,9 +473,27 @@ public final class LazarusServer implements AutoCloseable {
       guard();
       Optional<Task> t = queue.poll(queueName, lease);
       if (t.isPresent()) {
-        if (!lost.contains(shardOf(t.get().workflowId()))) return t;
-        ack(queueName, t.get().token()); // its new owner has queued it again from history
-        continue;
+        int shard = shardOf(t.get().workflowId());
+        Long fence = fences.get(shard);
+        if (fence == null) {
+          nack(queueName, t.get().token());
+          throw Status.FAILED_PRECONDITION.withDescription("shard " + shard + " is not served here").asRuntimeException();
+        }
+        if (lost.contains(shard)) {
+          ack(queueName, t.get().token()); // its new owner has queued it again from history
+          continue;
+        }
+        try {
+          if (o.store.currentFence(shard) != fence) {
+            markStale(shard);
+            ack(queueName, t.get().token()); // its new owner has queued it again from history
+            continue;
+          }
+        } catch (StoreException e) {
+          nack(queueName, t.get().token());
+          throw e;
+        }
+        return t;
       }
       if (System.nanoTime() >= deadline || Context.current().isCancelled()) return Optional.empty();
       try {
@@ -632,8 +672,12 @@ public final class LazarusServer implements AutoCloseable {
             int used = o.store.attemptCount(p.workflowId(), p.scheduledEventId());
             if (used >= limit) {
               // The last attempt may have been handed out by the previous server and still be
-              // running. Give its worker one lease period to report before declaring failure.
-              Duration grace = Duration.between(o.clock.now(), startedAt.plus(o.activityLease));
+              // running. Start its reporting grace when this server first observes exhaustion;
+              // startup and recovery delay must not consume the worker's lease window.
+              ActivityKey key = new ActivityKey(p.workflowId(), p.scheduledEventId());
+              Instant now = o.clock.now();
+              Instant deadline = exhaustionDeadlines.computeIfAbsent(key, ignored -> now.plus(o.activityLease));
+              Duration grace = Duration.between(now, deadline);
               if (grace.isPositive()) {
                 queue.nackAfter(ACTIVITY_QUEUE, t.token(), grace);
                 continue;
@@ -650,10 +694,13 @@ public final class LazarusServer implements AutoCloseable {
             // Persist before acting. If this is Unavailable it may have counted, so the task is
             // not handed out: an attempt can be lost this way, never gained.
             int shard = shardOf(p.workflowId());
-            attempt = o.store.recordAttempt(shard, fences.get(shard), p.workflowId(), p.scheduledEventId());
+            attempt = o.store.recordAttempt(shard, fences.get(shard), p.workflowId(), p.scheduledEventId(), t.token());
           } catch (StoreException.StaleFence e) {
             markStale(shardOf(p.workflowId()));
             throw e;
+          } catch (StoreException.WorkflowClosed e) {
+            ack(ACTIVITY_QUEUE, t.token());
+            continue;
           }
           if (o.attemptTimeout != null) attemptDeadlines.put(t.token(), o.clock.now().plus(o.attemptTimeout));
           ActivityTask.Builder b = ActivityTask.newBuilder().setHasTask(true).setToken(t.token()).setWorkflowId(p.workflowId())
@@ -691,8 +738,11 @@ public final class LazarusServer implements AutoCloseable {
         }
         // Only the current lease holder may fail an attempt: a late report from an earlier one
         // must not declare failure while a newer attempt is running.
-        if (!extendLease(req.getToken())) throw Status.NOT_FOUND.withDescription("lease expired").asRuntimeException();
+        boolean leaseHeld = extendLease(req.getToken());
         int n = o.store.attemptCount(req.getWorkflowId(), req.getScheduledEventId());
+        if (!leaseHeld && (n < limit || !o.store.isCurrentAttempt(req.getWorkflowId(), req.getScheduledEventId(), req.getToken()))) {
+          throw Status.NOT_FOUND.withDescription("lease expired").asRuntimeException();
+        }
         if (n < limit) {
           Duration backoff = o.retryBackoff.multipliedBy(1L << Math.min(Math.max(n - 1, 0), 6));
           try {

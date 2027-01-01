@@ -15,6 +15,7 @@ import dev.lazarus.api.GetHistoryRequest;
 import dev.lazarus.api.PollRequest;
 import dev.lazarus.api.StartWorkflowRequest;
 import dev.lazarus.api.WorkflowStatus;
+import dev.lazarus.api.WorkflowTask;
 import dev.lazarus.history.Event;
 import dev.lazarus.history.EventCodec;
 import dev.lazarus.history.EventType;
@@ -354,6 +355,25 @@ class E2ETest {
    * still running and reachable, is a zombie: the store must reject its writes
    * and it must refuse work.
    */
+  @ParameterizedTest @MethodSource("backends")
+  void staleServerDoesNotDispatchQueuedWorkAfterTakeover(String backend) throws Exception {
+    Store store = newStore(backend);
+    Node old = node(store, null);
+    LazarusClient oldClient = old.client(closer);
+    start(oldClient, "queued-before-takeover", "x", "");
+
+    Node current = node(store, null);
+    LazarusClient currentClient = current.client(closer);
+    StatusRuntimeException refused = assertThrows(StatusRuntimeException.class,
+        () -> currentTask(oldClient));
+    assertEquals(Status.Code.FAILED_PRECONDITION, refused.getStatus().getCode());
+    assertTrue(currentTask(currentClient).getHasTask(), "the new owner did not retain the recovered task");
+  }
+
+  private static WorkflowTask currentTask(LazarusClient client) {
+    return client.worker.pollWorkflowTask(PollRequest.newBuilder().setWorkerId("handoff-check").build());
+  }
+
   @ParameterizedTest @MethodSource("backends")
   void zombieServerIsFencedOff(String backend) throws Exception {
     Store store = newStore(backend);
