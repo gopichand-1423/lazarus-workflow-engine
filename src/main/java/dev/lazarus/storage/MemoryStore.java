@@ -24,6 +24,7 @@ public final class MemoryStore implements Store, StoreTestHooks {
   private final Map<String, Wf> workflows = new HashMap<>();
   private final Map<Integer, long[]> shards = new HashMap<>(); // shard -> {epoch}
   private final Map<String, Integer> attempts = new HashMap<>();
+  private int shardCount;
   private final StoreFaults faults;
   private boolean noFence;
   private int staleCommits;
@@ -71,6 +72,11 @@ public final class MemoryStore implements Store, StoreTestHooks {
     if (rec != null && fence < rec[0]) staleCommits++; // only reachable with fencing disabled
 
     if (faults.shouldFailAfterCommit("append")) throw new StoreException.Unavailable("injected: committed, ack lost");
+  }
+
+  @Override public synchronized int claimShardCount(int proposed) {
+    if (shardCount == 0) shardCount = shards.isEmpty() ? proposed : 1;
+    return shardCount;
   }
 
   @Override public synchronized int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {

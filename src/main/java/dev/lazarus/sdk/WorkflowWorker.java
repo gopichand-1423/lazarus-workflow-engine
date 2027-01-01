@@ -8,6 +8,7 @@ import dev.lazarus.engine.Execution;
 import dev.lazarus.history.Event;
 import dev.lazarus.history.EventCodec;
 import dev.lazarus.workflow.WorkflowFn;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -31,6 +32,7 @@ public final class WorkflowWorker {
   private final int concurrency;
   private final Consumer<String> log;
   private final AtomicBoolean running = new AtomicBoolean();
+  private final AtomicBoolean reportedRejection = new AtomicBoolean();
   private final List<Thread> threads = new ArrayList<>();
 
   public WorkflowWorker(LazarusClient client, String id, Map<String, WorkflowFn> workflows, int concurrency, Consumer<String> log) {
@@ -71,6 +73,12 @@ public final class WorkflowWorker {
         WorkflowTask task = client.worker.pollWorkflowTask(PollRequest.newBuilder().setWorkerId(id).build());
         if (task.getHasTask()) handle(task);
       } catch (StatusRuntimeException e) {
+        // Retrying cannot fix a wrong token, so say so once even if no log was supplied.
+        if (e.getStatus().getCode() == Status.Code.UNAUTHENTICATED && reportedRejection.compareAndSet(false, true)) {
+          String message = "workflow worker " + id + " is rejected by the server: " + e.getStatus().getDescription();
+          log.accept(message);
+          System.getLogger(WorkflowWorker.class.getName()).log(System.Logger.Level.WARNING, message);
+        }
         sleep(50); // server down, zombie, or transient: back off and retry
       } catch (RuntimeException e) {
         log.accept("workflow worker " + id + ": " + e);

@@ -5,7 +5,13 @@ set -e
 rm -f /etc/apt/sources.list.d/nodesource.list* 2>/dev/null || true
 apt-get update -qq >/dev/null 2>&1 || true
 apt-get install -y -qq openjdk-21-jdk-headless junit5 libpostgresql-jdbc-java libprotobuf-java protobuf-compiler \
-  libgrpc-java libjackson2-databind-java libprotoc-dev libprotobuf-dev libgeronimo-annotation-1.3-spec-java g++ postgresql >/tmp/apt.log 2>&1
+  libgrpc-java libjackson2-databind-java libprotoc-dev libprotobuf-dev libgeronimo-annotation-1.3-spec-java g++ postgresql libnetty-tcnative-java libnetty-tcnative-jni >/tmp/apt.log 2>&1
+
+# TLS needs ALPN, which this distro's netty only gets through OpenSSL (netty-tcnative). The package names
+# the library with a hyphen but netty looks for an underscore, and it rejects a symlink. So copy it.
+for so in /usr/lib/*-linux-gnu/jni/libnetty-tcnative.so; do
+  cp "$so" "$(dirname "$so")/libnetty_tcnative.so"
+done
 
 # protoc-gen-grpc-java is not packaged: build it from the matching grpc-java tag.
 # (protobuf 3.21 renamed java_names.h to names.h; a one-line shim bridges the old include.)

@@ -31,11 +31,13 @@ import dev.lazarus.network.MemoryQueue;
 import dev.lazarus.network.QueueFaults;
 import dev.lazarus.network.Task;
 import dev.lazarus.network.TaskQueue;
+import dev.lazarus.storage.Sharding;
 import dev.lazarus.storage.Store;
 import dev.lazarus.storage.StoreException;
 import io.grpc.BindableService;
 import io.grpc.Context;
 import io.grpc.ServerBuilder;
+import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -46,8 +48,12 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.NavigableSet;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -73,7 +79,10 @@ public final class LazarusServer implements AutoCloseable {
   /** Configuration; defaults are sensible for local use. */
   public static final class Options {
     public Store store;
-    public int shard;
+    /** How many shards the database is divided into; fixed by the first server to use it. */
+    public int shardCount = 1;
+    /** The shards this server takes; null means all of them. */
+    public Set<Integer> shards;
     public String owner = "lazarus-server";
     public Clock clock = new RealClock();
     public TaskQueue queue;
@@ -82,6 +91,8 @@ public final class LazarusServer implements AutoCloseable {
     public int defaultMaxAttempts = 3;
     /** Longest one attempt may hold its lease, however often it heartbeats; null means no limit. */
     public Duration attemptTimeout;
+    /** Every call must carry this token; null admits everyone. See {@link TokenAuth}. */
+    public String authToken;
     public Duration retryBackoff = Duration.ofSeconds(1);
     public Duration pollWait = Duration.ofSeconds(1);
     public Duration timerPoll = Duration.ofMillis(50);
@@ -90,34 +101,60 @@ public final class LazarusServer implements AutoCloseable {
   }
 
   private final Options o;
-  private final long fence;
+  private final NavigableMap<Integer, Long> fences = new TreeMap<>(); // fixed after construction
+  private final Set<Integer> lost = ConcurrentHashMap.newKeySet(); // shards another server has taken
   private final TaskQueue queue;
-  private final AtomicBoolean stale = new AtomicBoolean();
   private final AtomicBoolean closed = new AtomicBoolean();
   private final Map<String, Instant> attemptDeadlines = new ConcurrentHashMap<>(); // lease token -> cut-off
   private final Instant startedAt;
+  private final TokenAuth auth;
   private final Metrics metrics = new Metrics();
   private final Thread background;
 
   /**
-   * Takes the shard (a new, higher fencing token: any previous owner becomes a
-   * zombie) and re-queues all work the shard owns.
+   * Takes its shards (each with a new, higher fencing token: any previous owner of that shard becomes
+   * a zombie for it) and re-queues all work they hold.
    */
   public LazarusServer(Options o) {
     if (o.store == null) throw new IllegalArgumentException("Options.store is required");
     this.o = o;
-    this.fence = o.store.acquireFence(o.shard, o.owner);
+    // Everything that can be wrong is checked before this server takes a shard from another.
+    this.auth = o.authToken == null ? null : new TokenAuth(o.authToken);
+    NavigableSet<Integer> mine = shardsToTake(o);
+    int recorded = o.store.claimShardCount(o.shardCount);
+    if (recorded != o.shardCount) {
+      throw new IllegalStateException("this database has " + recorded + " shard(s), not " + o.shardCount);
+    }
+    for (int shard : mine) {
+      fences.put(shard, o.store.acquireFence(shard, o.owner));
+      o.log.accept("acquired shard " + shard + " with fencing token " + fences.get(shard));
+    }
     this.startedAt = o.clock.now();
-    // A caller that supplies its own queue must keep lease tokens unique across servers itself.
-    this.queue = o.queue != null ? o.queue : new MemoryQueue(o.clock, QueueFaults.NONE, fence + "-");
-    o.log.accept("acquired shard " + o.shard + " with fencing token " + fence);
+    // Tokens must differ between a server and its replacement: a shard and its fence are never reused.
+    // A caller that supplies its own queue must see to that itself.
+    this.queue = o.queue != null ? o.queue
+        : new MemoryQueue(o.clock, QueueFaults.NONE, fences.firstKey() + "." + fences.firstEntry().getValue() + "-");
     recover();
     this.background = Thread.ofPlatform().daemon().name("lazarus-background").unstarted(this::backgroundLoop);
     this.background.start();
   }
 
-  /** The fencing token this server holds. */
-  public long fence() { return fence; }
+  private static NavigableSet<Integer> shardsToTake(Options o) {
+    if (o.shardCount < 1 || o.shardCount > Sharding.MAX_SHARDS) throw new IllegalArgumentException("shardCount out of range: " + o.shardCount);
+    NavigableSet<Integer> mine = new TreeSet<>();
+    if (o.shards == null) {
+      for (int i = 0; i < o.shardCount; i++) mine.add(i);
+    } else {
+      mine.addAll(o.shards);
+    }
+    if (mine.isEmpty() || mine.first() < 0 || mine.last() >= o.shardCount) {
+      throw new IllegalArgumentException("shards " + mine + " do not fit " + o.shardCount + " shard(s)");
+    }
+    return mine;
+  }
+
+  /** The fencing token held for the lowest of this server's shards. */
+  public long fence() { return fences.firstEntry().getValue(); }
 
   /** Adds both services to a gRPC server builder. */
   public void register(ServerBuilder<?> b) {
@@ -125,9 +162,13 @@ public final class LazarusServer implements AutoCloseable {
     b.addService(workerService());
   }
 
-  public BindableService frontend() { return new Frontend(); }
+  public BindableService frontend() { return secured(new Frontend()); }
 
-  public BindableService workerService() { return new Worker(); }
+  public BindableService workerService() { return secured(new Worker()); }
+
+  private BindableService secured(BindableService service) {
+    return auth == null ? service : () -> ServerInterceptors.intercept(service, auth);
+  }
 
   @Override public void close() {
     closed.set(true);
@@ -143,24 +184,34 @@ public final class LazarusServer implements AutoCloseable {
     Map<String, String[]> gauges = new LinkedHashMap<>();
     gauges.put("lazarus_queue_tasks", new String[] {"Tasks waiting, leased or backing off.",
         "{queue=\"workflow\"} " + queue.depth(WORKFLOW_QUEUE), "{queue=\"activity\"} " + queue.depth(ACTIVITY_QUEUE)});
-    gauges.put("lazarus_server_fenced", new String[] {"1 once a write was rejected because another server owns the shard.",
-        " " + (stale.get() ? 1 : 0)});
-    gauges.put("lazarus_fencing_token", new String[] {"This server's fencing token.", " " + fence});
+    List<String> fenced = new ArrayList<>(List.of("1 once a write was rejected because another server owns the shard."));
+    List<String> tokens = new ArrayList<>(List.of("The fencing token this server holds for the shard."));
+    fences.forEach((shard, fence) -> {
+      fenced.add("{shard=\"" + shard + "\"} " + (lost.contains(shard) ? 1 : 0));
+      tokens.add("{shard=\"" + shard + "\"} " + fence);
+    });
+    gauges.put("lazarus_server_fenced", fenced.toArray(String[]::new));
+    gauges.put("lazarus_fencing_token", tokens.toArray(String[]::new));
     return metrics.render(gauges);
   }
 
-  private void markStale() {
-    if (stale.compareAndSet(false, true)) {
-      o.log.accept("fencing token " + fence + " was rejected: another server owns shard " + o.shard
-          + "; this server is now a zombie and will refuse work");
+  private int shardOf(String wfId) { return Sharding.of(wfId, o.shardCount); }
+
+  private void markStale(int shard) {
+    if (lost.add(shard)) {
+      o.log.accept("fencing token " + fences.get(shard) + " was rejected: another server owns shard " + shard
+          + "; this server will refuse work for it");
     }
   }
 
+  private boolean allLost() { return lost.size() == fences.size(); }
+
   private void append(String wfId, long version, List<Event> events) {
+    int shard = shardOf(wfId);
     try {
       long began = System.nanoTime();
       try {
-        o.store.appendEvents(o.shard, fence, wfId, version, events);
+        o.store.appendEvents(shard, fences.get(shard), wfId, version, events);
       } catch (StoreException e) {
         metrics.appendFailed(e);
         throw e;
@@ -169,13 +220,29 @@ public final class LazarusServer implements AutoCloseable {
       }
       metrics.appended(events);
     } catch (StoreException.StaleFence e) {
-      markStale();
+      markStale(shard);
       throw e;
     }
   }
 
   private void guard() {
-    if (stale.get()) throw Status.FAILED_PRECONDITION.withDescription("this server no longer owns the shard").asRuntimeException();
+    if (allLost()) throw Status.FAILED_PRECONDITION.withDescription("this server no longer owns the shard").asRuntimeException();
+  }
+
+  /** Refuses a call about a workflow this server must not write to. */
+  private void guard(String wfId) {
+    int shard = shardOf(wfId);
+    if (!fences.containsKey(shard)) {
+      throw Status.FAILED_PRECONDITION.withDescription("shard " + shard + " is not served here").asRuntimeException();
+    }
+    if (lost.contains(shard)) throw Status.FAILED_PRECONDITION.withDescription("this server no longer owns the shard").asRuntimeException();
+  }
+
+  /** Open workflows on the shards this server still owns. */
+  private List<String> openWorkflowIds() {
+    List<String> ids = new ArrayList<>();
+    for (int shard : fences.keySet()) if (!lost.contains(shard)) ids.addAll(o.store.listOpenWorkflowIds(shard));
+    return ids;
   }
 
   private static StatusRuntimeException toStatus(StoreException e) {
@@ -257,7 +324,7 @@ public final class LazarusServer implements AutoCloseable {
    * says exactly what is still outstanding: re-queue it all.
    */
   private void recover() {
-    List<String> ids = o.store.listOpenWorkflowIds(o.shard);
+    List<String> ids = openWorkflowIds();
     for (String id : ids) {
       List<Event> h = o.store.getHistory(id);
       enqueueWorkflowTask(id);
@@ -269,7 +336,7 @@ public final class LazarusServer implements AutoCloseable {
 
   /** Safety net for a publish lost between "persisted" and "enqueued". */
   private void sweepOrphans() {
-    for (String id : o.store.listOpenWorkflowIds(o.shard)) {
+    for (String id : openWorkflowIds()) {
       List<Event> h;
       try {
         h = o.store.getHistory(id);
@@ -293,7 +360,7 @@ public final class LazarusServer implements AutoCloseable {
 
   private void fireDueTimers() {
     Instant now = now();
-    for (String id : o.store.listOpenWorkflowIds(o.shard)) {
+    for (String id : openWorkflowIds()) {
       List<Event> h;
       try {
         h = o.store.getHistory(id);
@@ -327,7 +394,7 @@ public final class LazarusServer implements AutoCloseable {
     while (!closed.get()) {
       try {
         Thread.sleep(o.timerPoll.toMillis());
-        if (stale.get()) continue;
+        if (allLost()) continue;
         fireDueTimers();
         if (System.nanoTime() - lastSweep >= o.sweepEvery.toNanos()) {
           forgetPassedDeadlines();
@@ -383,7 +450,11 @@ public final class LazarusServer implements AutoCloseable {
     while (true) {
       guard();
       Optional<Task> t = queue.poll(queueName, lease);
-      if (t.isPresent()) return t;
+      if (t.isPresent()) {
+        if (!lost.contains(shardOf(t.get().workflowId()))) return t;
+        ack(queueName, t.get().token()); // its new owner has queued it again from history
+        continue;
+      }
       if (System.nanoTime() >= deadline || Context.current().isCancelled()) return Optional.empty();
       try {
         Thread.sleep(10);
@@ -407,10 +478,10 @@ public final class LazarusServer implements AutoCloseable {
   private final class Frontend extends FrontendGrpc.FrontendImplBase {
     @Override public void startWorkflow(StartWorkflowRequest req, StreamObserver<StartWorkflowResponse> out) {
       reply(out, () -> {
-        guard();
         if (req.getWorkflowId().isEmpty() || req.getWorkflowType().isEmpty()) {
           throw Status.INVALID_ARGUMENT.withDescription("workflow_id and workflow_type are required").asRuntimeException();
         }
+        guard(req.getWorkflowId());
         Event start = Execution.startedEvent(req.getWorkflowId(), req.getWorkflowType(), req.getInput().toByteArray(), now());
         try {
           append(req.getWorkflowId(), 0, List.of(start));
@@ -491,7 +562,7 @@ public final class LazarusServer implements AutoCloseable {
 
     @Override public void respondWorkflowTask(RespondWorkflowTaskRequest req, StreamObserver<Empty> out) {
       reply(out, () -> {
-        guard();
+        guard(req.getWorkflowId());
         List<Event> events = new ArrayList<>();
         for (dev.lazarus.api.Event pe : req.getNewEventsList()) {
           try {
@@ -578,9 +649,10 @@ public final class LazarusServer implements AutoCloseable {
             }
             // Persist before acting. If this is Unavailable it may have counted, so the task is
             // not handed out: an attempt can be lost this way, never gained.
-            attempt = o.store.recordAttempt(o.shard, fence, p.workflowId(), p.scheduledEventId());
+            int shard = shardOf(p.workflowId());
+            attempt = o.store.recordAttempt(shard, fences.get(shard), p.workflowId(), p.scheduledEventId());
           } catch (StoreException.StaleFence e) {
-            markStale();
+            markStale(shardOf(p.workflowId()));
             throw e;
           }
           if (o.attemptTimeout != null) attemptDeadlines.put(t.token(), o.clock.now().plus(o.attemptTimeout));
@@ -598,7 +670,7 @@ public final class LazarusServer implements AutoCloseable {
 
     @Override public void respondActivityCompleted(RespondActivityCompletedRequest req, StreamObserver<Empty> out) {
       reply(out, () -> {
-        guard();
+        guard(req.getWorkflowId());
         Outcome oc = recordActivityOutcome(req.getWorkflowId(), req.getScheduledEventId(), req.getResult().toByteArray(), null);
         if (oc == Outcome.RETRY) throw Status.UNAVAILABLE.withDescription("could not record the activity outcome").asRuntimeException();
         ack(ACTIVITY_QUEUE, req.getToken());
@@ -609,7 +681,7 @@ public final class LazarusServer implements AutoCloseable {
 
     @Override public void respondActivityFailed(RespondActivityFailedRequest req, StreamObserver<Empty> out) {
       reply(out, () -> {
-        guard();
+        guard(req.getWorkflowId());
         List<Event> h = o.store.getHistory(req.getWorkflowId());
         int limit = o.defaultMaxAttempts;
         for (Event e : h) {

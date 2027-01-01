@@ -67,6 +67,7 @@ class LazarusServerTest {
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
     @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
+    @Override public int claimShardCount(int proposed) { return inner.claimShardCount(proposed); }
 
     @Override public void appendEvents(int shard, long fence, String id, long version, List<Event> events) {
       inner.appendEvents(shard, fence, id, version, events);
@@ -91,6 +92,7 @@ class LazarusServerTest {
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
     @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
+    @Override public int claimShardCount(int proposed) { return inner.claimShardCount(proposed); }
     @Override public List<Event> getHistory(String id) { return inner.getHistory(id); }
 
     @Override public void appendEvents(int shard, long fence, String id, long version, List<Event> events) {
@@ -266,7 +268,7 @@ class LazarusServerTest {
     assertEquals(appends, metric("lazarus_history_append_duration_seconds_bucket{le=\"+Inf\"}"));
     assertTrue(appends >= 4, "appends: " + appends);
     assertEquals(0, metric("lazarus_queue_tasks{queue=\"activity\"}"));
-    assertEquals(0, metric("lazarus_server_fenced"));
+    assertEquals(0, metric("lazarus_server_fenced{shard=\"0\"}"));
   }
 
   @Test void metricsShowExhaustionAndAFencedServer() throws Exception {
@@ -287,7 +289,7 @@ class LazarusServerTest {
     assertEquals(1, metric("lazarus_activity_reattempts_total"));
     store.acquireFence(0, "someone-else");
     assertThrows(StatusRuntimeException.class, () -> start("x"));
-    assertEquals(1, metric("lazarus_server_fenced"));
+    assertEquals(1, metric("lazarus_server_fenced{shard=\"0\"}"));
     assertEquals(1, metric("lazarus_history_append_failures_total{reason=\"stale_fence\"}"));
   }
 
@@ -300,7 +302,7 @@ class LazarusServerTest {
     HttpResponse<String> ok = http.send(HttpRequest.newBuilder(URI.create(base + "/metrics")).build(), HttpResponse.BodyHandlers.ofString());
     assertEquals(200, ok.statusCode());
     assertEquals("text/plain; version=0.0.4; charset=utf-8", ok.headers().firstValue("content-type").orElseThrow());
-    assertTrue(ok.body().contains("# TYPE lazarus_fencing_token gauge\nlazarus_fencing_token 1\n"), ok.body());
+    assertTrue(ok.body().contains("# TYPE lazarus_fencing_token gauge\nlazarus_fencing_token{shard=\"0\"} 1\n"), ok.body());
     assertEquals(404, http.send(HttpRequest.newBuilder(URI.create(base + "/metricsx")).build(), HttpResponse.BodyHandlers.discarding()).statusCode());
   }
 

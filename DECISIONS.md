@@ -6,7 +6,6 @@
 - Concurrency model: **Temporal-style coroutines** multiplexed by a deterministic dispatcher. First demo: **payment saga** (charge → reserve → ship + compensation).
 - Working style: user wants options/questions up front, then "continue as you wish"; wants robustness over breadth.
 - **Mid-project: user switched Go → Java** ("complete the project with Java"). Package root `dev.lazarus`. The Go tree is archived, not maintained.
-- Current task constraint: documentation only — **do not modify application source**.
 
 ## Technical decisions and why
 | Decision | Why | Alternatives rejected |
@@ -42,11 +41,13 @@
 - Dev sandbox: Ubuntu 24.04, only apt mirrors + GitHub reachable; **no Maven Central, no Docker, no Go proxy**. State outside `/mnt/user-data/outputs` is wiped unpredictably; PostgreSQL stops between commands (start it inside each command that needs it). `sh` is dash: no brace expansion, no `time`.
 - Dependencies are old distro versions (gRPC 1.41.3, protobuf 3.21.12, JUnit console 1.9.1 with Jupiter 5.9.1) — APIs chosen accordingly.
 - Tests needing PostgreSQL read `LAZARUS_PG_URL` and skip without it; they DROP/recreate the three tables.
-- Single shard (id 0), plaintext gRPC, no auth. Queue semantics are at-least-once by design.
+- Plaintext and no auth unless the TLS and token flags are set; shards are assigned by hand. Queue semantics are at-least-once by design.
 - Workflow code must be deterministic: no wall clock, randomness, own threads or I/O (use ctx.*).
 - A fresh `Config`/registry must be built per simulator run (the saga's flake source holds a stateful RNG).
 
 ## Contradictions between discussion and the actual code (found while writing these docs)
+Historical record from before 26 Dec; see PROGRESS.md for the current state.
+
 1. Makefile advertises `demo` and `server`; **the classes do not exist**.
 2. Earlier messages implied Java e2e was passing; on this rebuilt tree it ran for the first time here: **10/12**, poison test fails (Go's passed).
 3. Brief/discussion: Compose + kind, Prometheus/Grafana, OTel, Toxiproxy, sqlc. **None exist for Java** (sqlc/compose/CI exist only in the Go archive; kind/metrics/OTel/Toxiproxy exist nowhere).
@@ -68,3 +69,7 @@
 - The attempt timeout is server-wide; a per-activity one would change the history format.
 - Database and client calls are time-bounded. `idle_in_transaction_session_timeout` is what protects
   takeover: timeouts in a partitioned server cannot release locks it holds in the database.
+- TLS before multiple shards. One shared bearer token, checked by an interceptor wrapped around the
+  services; refused without TLS. Plaintext stays the default so existing setups keep working.
+- Shards: fixed assignment, CRC32 placement, count recorded in the database and immutable. Losing one
+  shard to another server stops only that shard. Reads may be served by any server.

@@ -15,6 +15,12 @@ import java.util.List;
  */
 public interface Store {
   /** Takes ownership of {@code shard}, strictly increasing its epoch. Every earlier token becomes stale. */
+  /**
+   * Records the number of shards if none is recorded, and returns the recorded number. A database
+   * that already has shards from before the number was recorded has 1.
+   */
+  int claimShardCount(int proposed);
+
   long acquireFence(int shard, String owner);
 
   /** The shard's current epoch, or 0 if never acquired. */

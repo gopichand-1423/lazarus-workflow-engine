@@ -8,6 +8,7 @@ import dev.lazarus.api.HeartbeatRequest;
 import dev.lazarus.api.PollRequest;
 import dev.lazarus.api.RespondActivityCompletedRequest;
 import dev.lazarus.api.RespondActivityFailedRequest;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +23,7 @@ public final class ActivityRunner {
   private final int concurrency;
   private final Consumer<String> log;
   private final AtomicBoolean running = new AtomicBoolean();
+  private final AtomicBoolean reportedRejection = new AtomicBoolean();
   private final List<Thread> threads = new ArrayList<>();
 
   public ActivityRunner(LazarusClient client, String id, ActivityRegistry registry, int concurrency, Consumer<String> log) {
@@ -59,6 +61,12 @@ public final class ActivityRunner {
         ActivityTask task = client.worker.pollActivityTask(PollRequest.newBuilder().setWorkerId(id).build());
         if (task.getHasTask()) run(task);
       } catch (StatusRuntimeException e) {
+        // Retrying cannot fix a wrong token, so say so once even if no log was supplied.
+        if (e.getStatus().getCode() == Status.Code.UNAUTHENTICATED && reportedRejection.compareAndSet(false, true)) {
+          String message = "activity runner " + id + " is rejected by the server: " + e.getStatus().getDescription();
+          log.accept(message);
+          System.getLogger(ActivityRunner.class.getName()).log(System.Logger.Level.WARNING, message);
+        }
         sleep(50);
       } catch (RuntimeException e) {
         log.accept("activity runner " + id + ": " + e);

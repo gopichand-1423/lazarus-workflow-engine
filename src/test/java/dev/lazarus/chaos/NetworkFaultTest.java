@@ -238,7 +238,7 @@ class NetworkFaultTest {
             () -> old.client.worker.respondActivityCompleted(report));
         assertEquals(Status.Code.UNAVAILABLE, refused.getStatus().getCode(), refused.getMessage());
         assertEquals(before, direct.getHistory("w").size(), "the replaced server wrote to history");
-        assertTrue(old.core.renderMetrics().contains("lazarus_server_fenced 1"), "the old server does not know it was replaced");
+        assertTrue(old.core.renderMetrics().contains("lazarus_server_fenced{shard=\"0\"} 1"), "the old server does not know it was replaced");
         next.startWorkers(next.port());
         assertCompletedOnce(direct, "w");
       }

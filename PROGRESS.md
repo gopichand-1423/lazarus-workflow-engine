@@ -1,14 +1,16 @@
 # Lazarus — Progress
 
-## Verification baseline (26 Dec 2026)
-- `make test` with PostgreSQL 16: 114/114 pass. Sources: 49 main, 16 test, 34 generated.
-- `make sim` (2000 seeds): no violations. `make verify` (200 seeds): identical across two runs.
+## Verification baseline (30 Dec 2026)
+- `make test` with PostgreSQL 16: 134 pass, 7 network tests skipped; those 7 pass when run with Toxiproxy.
+  Sources: 54 main, 21 test, 34 generated.
+- `make sim` and the CI delivery-limit sweep (2000 seeds each): no violations. `make verify` (200 seeds): identical across two runs.
+- These are local runs, not CI. The Maven build has not been run on this code.
 - `make demo` runs; `ServerMain` was smoke-tested with `kill -9` and takeover on PostgreSQL.
 
 ## Implemented
 History/codec, clock, store (memory, PostgreSQL), leased queue, dispatcher, replay engine, activity layer,
 simulator + payment saga, gRPC server and workers, `SimRun`, `ServerMain`, `Demo`, README.
-`pom.xml` and `.github/workflows/ci.yml` exist but are UNTESTED (no Maven Central or Actions here).
+`pom.xml` and CI: the owner reported both CI jobs passing before TLS was added.
 
 ## Mutation checks on this tree
 | Mutation | Result |
@@ -44,9 +46,24 @@ a pool waiter stuck for good; a partitioned server's open transaction blocking t
 deadline; dead gRPC connections reused. The server has no keepalive of its own towards clients. The storm
 test checks liveness: its fault schedule is seeded, thread timing is not.
 
+## TLS and auth
+`ServerMain --tls-cert --tls-key --token-file` (or `LAZARUS_TOKEN`), `server/TokenAuth`,
+`LazarusClient.connectTls`, `SecurityTest`. The Makefile build needs netty-tcnative for ALPN; the Maven
+build relies on the JDK and is checked only by CI.
+
+## Multiple shards (fixed assignment, chosen by the owner)
+`storage/Sharding` (CRC32 mod N; never change it), `Store.claimShardCount` (table `cluster`), per-shard
+fences and loss in `LazarusServer`, `sdk/ShardRouter`, `ServerMain --shard-count --shards`, `ShardingTest`.
+Six safeguards mutation-checked. Limits: simulator is single-shard; the timer scan queries once per owned
+shard per tick; no router-level retry or reload. CI has not run this code.
+
+## Next
+Only `kind` is left of the roadmap items listed as next (needs Docker, unavailable in the sandbox).
+Also never built: OpenTelemetry, Grafana dashboard, per-activity timeouts.
+
 ## Roadmap (order chosen 26 Dec)
-1. Simulator test gaps (done). 2. CI (written, first run pending). 3. Per-attempt timeouts and persisted
-delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 5. Toxiproxy (done). 6. Multiple shards, TLS/auth, kind.
+1. Simulator test gaps (done). 2. CI (done). 3. Per-attempt timeouts and persisted
+delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 5. Toxiproxy (done). 6. TLS/auth (done, moved ahead), then multiple shards (done), then kind.
 
 ## Known issues
 1. After a takeover, a last attempt has only one lease period to report (heartbeats cannot renew it on
@@ -59,8 +76,7 @@ delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 
 6. e2e tests use wall-clock timing.
 
 ## Not implemented
-docker-compose, Grafana, OpenTelemetry, kind, multiple shards, TLS/auth,
-per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.
+docker-compose, Grafana, OpenTelemetry, kind, per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.
 
 ## Environment
 - Only apt mirrors and GitHub reachable; no Maven Central, no Docker. Distro versions: gRPC 1.41.3,

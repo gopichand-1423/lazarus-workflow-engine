@@ -40,6 +40,34 @@ which this repository does not automate (no load balancer or discovery).
 process and count only confirmed writes. Worth alerting on: `lazarus_server_fenced == 1`, a rising
 `lazarus_activities_exhausted_total`, and `lazarus_history_append_failures_total{reason="unavailable"}`.
 
+### TLS and the access token
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 -subj /CN=lazarus \
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout key.pem -out cert.pem
+openssl rand -hex 24 > token && chmod 600 key.pem token
+make server ARGS="--tls-cert=cert.pem --tls-key=key.pem --token-file=token --pg-url='jdbc:...'"
+```
+
+Clients connect with `LazarusClient.connectTls(host, port, Path.of("cert.pem"), token)`; pass null for the
+certificate to use the JVM's authorities. The token may also come from `LAZARUS_TOKEN`. **Without these
+flags the server is plaintext and open to anyone who can reach it.** There is one token with full access,
+and changing it or the certificate needs a restart. With the `Makefile` build, TLS needs
+`libnetty-tcnative` (the setup script installs it).
+
+### Multiple shards
+
+```sh
+make server ARGS="--port=7233 --shard-count=4 --shards=0-1 --pg-url='jdbc:...'"
+make server ARGS="--port=7234 --shard-count=4 --shards=2-3 --pg-url='jdbc:...'"
+```
+
+The first server to use a database fixes the shard count for good (a database used before sharding has
+1). Assignment is manual: if a server dies, something must start a replacement with the same shards, and
+a shard nobody serves simply stalls. Clients use `ShardRouter.connect(4,
+"0-1=host:7233;2-3=host:7234", LazarusClient::connect)`: send calls about a workflow to
+`forWorkflow(id)`, and run workers against every client in `servers()`.
+
 ## Writing a workflow
 
 ```java
@@ -76,7 +104,7 @@ LAZARUS_TOXIPROXY_URL=http://127.0.0.1:8474 make test
 The simulator drives the engine with its own in-process driver. It does **not** exercise
 `LazarusServer` or gRPC; those are covered by the e2e and server tests only.
 
-CI (`.github/workflows/ci.yml`) has not been run yet.
+CI (`.github/workflows/ci.yml`) runs the suite with the Makefile build and with Maven.
 
 ## Network timeouts
 
@@ -86,8 +114,9 @@ Client: 30 s per call, and a silent connection is dropped by keepalive.
 
 ## Limitations
 
-- One shard.
-- No TLS or authentication. Do not expose the port.
+- Shards are assigned by hand; no automatic failover, rebalancing or request forwarding.
+- TLS and the token are opt-in. No client certificates, per-client identities or roles; the metrics port
+  has neither TLS nor authentication.
 - Attempts are counted when an activity is handed out. A lost response can use up an attempt whose
   body never ran.
 - After a takeover, an activity on its last attempt gets one lease period (default 30 s) to report
@@ -100,6 +129,5 @@ Client: 30 s per call, and a silent connection is dropped by keepalive.
 
 ## Build notes
 
-The `Makefile` uses the distribution's jars and is the tested build. `pom.xml` is **untested**: it was
-written without access to Maven Central. Its versions follow the distribution packages where possible;
-they are old, so check them for security advisories before deploying.
+The `Makefile` uses the distribution's jars; `pom.xml` builds with Maven. The versions follow the
+distribution packages where possible; they are old, so check them for security advisories before deploying.

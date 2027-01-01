@@ -97,7 +97,7 @@ class PostgresConcurrencyTest {
         Statement st = c.createStatement()) {
       long fence = s.acquireFence(0, "o");
       s.appendEvents(0, fence, "w", 0, List.of(started("w")));
-      st.execute("DROP TABLE activity_attempts"); // the schema as it was before attempts were persisted
+      st.execute("DROP TABLE activity_attempts, cluster"); // the schema as it was before attempts were persisted
       assertFalse(s.schemaIsCurrent());
       s.migrate();
       s.migrate();

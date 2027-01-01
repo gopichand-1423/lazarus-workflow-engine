@@ -42,6 +42,8 @@ final class FaultStore implements Store, StoreTestHooks {
     return n;
   }
 
+  @Override public int claimShardCount(int proposed) { return inner.claimShardCount(proposed); }
+
   @Override public int attemptCount(String workflowId, long scheduledEventId) {
     if (sf.shouldFail("attempt_count")) throw new StoreException.Unavailable("injected");
     return inner.attemptCount(workflowId, scheduledEventId);

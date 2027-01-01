@@ -1,0 +1,3 @@
+# Build output (Makefile and Maven)
+build/
+target/

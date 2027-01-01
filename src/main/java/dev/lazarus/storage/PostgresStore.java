@@ -39,6 +39,13 @@ public final class PostgresStore implements Store, AutoCloseable {
       );
       """;
 
+  private static final String CLUSTER_TABLE = """
+      CREATE TABLE IF NOT EXISTS cluster (
+          only_row    boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+          shard_count integer NOT NULL CHECK (shard_count > 0)
+      );
+      """;
+
   /** The full schema (a real deployment would use a migration tool). */
   public static final String SCHEMA = """
       CREATE TABLE shards (
@@ -60,7 +67,7 @@ public final class PostgresStore implements Store, AutoCloseable {
           data        jsonb  NOT NULL,
           PRIMARY KEY (workflow_id, event_id)
       ) PARTITION BY HASH (workflow_id);
-      """ + partitions() + ATTEMPTS_TABLE;
+      """ + partitions() + ATTEMPTS_TABLE + CLUSTER_TABLE;
 
   private static String partitions() {
     StringBuilder sb = new StringBuilder();
@@ -173,7 +180,7 @@ public final class PostgresStore implements Store, AutoCloseable {
 
   /** Creates the schema, or adds what an older one lacks. Safe to run again. */
   public void migrate() {
-    String sql = queryScalar("SELECT to_regclass('shards')") == null ? SCHEMA : ATTEMPTS_TABLE;
+    String sql = queryScalar("SELECT to_regclass('shards')") == null ? SCHEMA : ATTEMPTS_TABLE + CLUSTER_TABLE;
     tx(c -> {
       try (Statement st = c.createStatement()) { st.execute(sql); }
       return null;
@@ -182,13 +189,14 @@ public final class PostgresStore implements Store, AutoCloseable {
 
   /** Whether every table this version needs exists. */
   public boolean schemaIsCurrent() {
-    return queryScalar("SELECT to_regclass('shards')") != null && queryScalar("SELECT to_regclass('activity_attempts')") != null;
+    return queryScalar("SELECT to_regclass('shards')") != null && queryScalar("SELECT to_regclass('activity_attempts')") != null
+        && queryScalar("SELECT to_regclass('cluster')") != null;
   }
 
   /** Drops the Lazarus tables (tests only). */
   public void dropAll() {
     tx(c -> {
-      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts CASCADE"); }
+      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts, cluster CASCADE"); }
       return null;
     });
   }
@@ -203,6 +211,20 @@ public final class PostgresStore implements Store, AutoCloseable {
   }
 
   // ----------------------------------------------------------- Store
+
+  @Override public int claimShardCount(int proposed) {
+    return tx(c -> {
+      try (PreparedStatement ps = c.prepareStatement("INSERT INTO cluster (shard_count) "
+          + "SELECT CASE WHEN EXISTS (SELECT 1 FROM shards) THEN 1 ELSE ? END ON CONFLICT DO NOTHING")) {
+        ps.setInt(1, proposed);
+        ps.executeUpdate();
+      }
+      try (PreparedStatement ps = c.prepareStatement("SELECT shard_count FROM cluster"); ResultSet rs = ps.executeQuery()) {
+        rs.next();
+        return rs.getInt(1);
+      }
+    });
+  }
 
   @Override public long acquireFence(int shard, String owner) {
     return tx(c -> {

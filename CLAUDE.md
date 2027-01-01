@@ -10,8 +10,8 @@ simulator. Java 21, package `dev.lazarus`. Go archive (`/mnt/user-data/outputs/l
 
 ## Layout
 `src/main/java/dev/lazarus/{clock,history,storage,network,workflow,engine,activity,sim,examples/paymentsaga,cli,server,sdk}`;
-tests in `src/test/java/dev/lazarus/{storage,network,workflow,engine,activity,dst,e2e}`; `proto/lazarus.proto` → `gen/` (generated, `make proto`);
-`scripts/setup-dev-env.sh`, `scripts/checkpoint.sh`.
+tests in `src/test/java/dev/lazarus/{storage,network,workflow,engine,activity,dst,e2e,server,chaos}`; `proto/lazarus.proto` → `gen/` (generated, `make proto`);
+`scripts/setup-dev-env.sh`, `scripts/checkpoint.sh`, `scripts/toxiproxy.sh`.
 
 ## Commands (run from the project root)
 - Setup tools (apt + builds the gRPC protoc plugin + PostgreSQL): `sh scripts/setup-dev-env.sh`
@@ -19,7 +19,8 @@ tests in `src/test/java/dev/lazarus/{storage,network,workflow,engine,activity,ds
 - `export LAZARUS_PG_URL='jdbc:postgresql://127.0.0.1:5432/lazarus?user=lazarus&password=lazarus'` (unset ⇒ PG tests skip)
 - Build: `make compile` · tests: `make test` (~1–2 min with PG) · one class: `make test-one SELECT="--select-class=dev.lazarus.e2e.E2ETest"` (don't use `--select-method`)
 - Simulation: `make sim` (2000 seeds) · `make verify` (determinism) · `make simrun ARGS="--seed=7"` / `ARGS="--inject-bug --seeds=5"`
-- **Broken until implemented**: `make demo`, `make server` (classes missing). Regenerate stubs: `make proto`.
+- `make demo` · `make server ARGS="..."` (see README). Regenerate stubs: `make proto`.
+- Network fault tests: run `sh scripts/toxiproxy.sh &` and set `LAZARUS_TOXIPROXY_URL=http://127.0.0.1:8474` (else skipped).
 
 ## Conventions
 - Workflow code is deterministic: only `WorkflowContext` for time/randomness/IO/concurrency; no `Instant.now()`, `Random`, threads.
@@ -33,5 +34,5 @@ tests in `src/test/java/dev/lazarus/{storage,network,workflow,engine,activity,ds
 ## Restrictions / gotchas
 - Dev sandbox has no Maven Central/Docker/Go proxy; sandbox state can reset at any time → **start every command with** `cd /home/claude/lazarus-java 2>/dev/null || { echo RESET; exit 9; }`.
 - `sh` is dash: no `{a,b}` brace expansion, no `time`. Never filter build output so errors are hidden.
-- Checkpoint AFTER writing files (`MIN_FILES=90 sh scripts/checkpoint.sh`); it writes timestamped tarballs to `/mnt/user-data/outputs`. Never overwrite a good checkpoint.
-- Don't modify tests to hide failures. Known failing test: e2e poison (see PROGRESS.md bug #1).
+- Checkpoint AFTER writing files (`MIN_FILES=110 sh scripts/checkpoint.sh`); it writes timestamped tarballs to `/mnt/user-data/outputs`. Never overwrite a good checkpoint.
+- Don't modify tests to hide failures.

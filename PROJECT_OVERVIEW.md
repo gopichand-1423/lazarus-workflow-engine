@@ -45,12 +45,12 @@ behind interfaces from day one.
 ## Technology stack
 | Area | Choice |
 |---|---|
-| Language/runtime | Java 21 (virtual threads), plain `javac` + Makefile (no Maven/Gradle in the dev sandbox) |
+| Language/runtime | Java 21 (virtual threads), `javac` + Makefile; `pom.xml` for Maven (not runnable in the dev sandbox) |
 | RPC | gRPC-Java 1.41.3, protobuf 3.21.12 (`proto/lazarus.proto`, generated into `gen/`) |
 | Persistence | PostgreSQL 16 via JDBC (pgjdbc 42.7.2), JSONB events |
 | JSON | Jackson 2.14 (tree model, hand-written `EventCodec`) |
 | Tests | JUnit 5 (console standalone jar), seeded simulation, property test, differential test |
-| Planned but NOT built | Prometheus/Grafana, OpenTelemetry, Toxiproxy, Docker Compose / kind for Java |
+| Planned but NOT built | Grafana, OpenTelemetry, Docker Compose / kind |
 
 ## Reference artifacts
 - **Go archive**: `/mnt/user-data/outputs/lazarus.tar.gz` — the earlier, complete Go implementation (engine, DST,

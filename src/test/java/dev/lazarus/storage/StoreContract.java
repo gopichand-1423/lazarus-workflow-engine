@@ -79,6 +79,19 @@ public abstract class StoreContract {
     assertEquals(3, s.recordAttempt(0, g, "w", 2));
   }
 
+  @Test void theFirstShardCountStands() {
+    s = newStore();
+    assertEquals(4, s.claimShardCount(4));
+    assertEquals(4, s.claimShardCount(8));
+  }
+
+  /** Data written before the count was recorded all lives in shard 0. */
+  @Test void aDatabaseAlreadyInUseHasOneShard() {
+    s = newStore();
+    s.acquireFence(0, "o");
+    assertEquals(1, s.claimShardCount(4));
+  }
+
   @Test void staleFenceRejectedAndLeavesNoTrace() {
     s = newStore();
     long old = s.acquireFence(0, "A");
