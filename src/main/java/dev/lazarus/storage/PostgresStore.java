@@ -39,6 +39,13 @@ public final class PostgresStore implements Store, AutoCloseable {
           PRIMARY KEY (workflow_id, scheduled_event_id)
       );
       ALTER TABLE activity_attempts ADD COLUMN IF NOT EXISTS attempt_token text;
+      CREATE TABLE IF NOT EXISTS unresolved_activities (
+          shard_id integer NOT NULL,
+          workflow_id text NOT NULL,
+          scheduled_event_id bigint NOT NULL,
+          data jsonb NOT NULL,
+          PRIMARY KEY (shard_id, workflow_id, scheduled_event_id)
+      );
       """;
 
   private static final String CLUSTER_TABLE = """
@@ -187,6 +194,17 @@ public final class PostgresStore implements Store, AutoCloseable {
       try (Statement st = c.createStatement()) { st.execute(sql); }
       return null;
     });
+    tx(c -> {
+      String backfill = "INSERT INTO unresolved_activities (shard_id, workflow_id, scheduled_event_id, data) "
+          + "SELECT w.shard_id, scheduled.workflow_id, scheduled.event_id, scheduled.data FROM workflows w "
+          + "JOIN events scheduled ON scheduled.workflow_id = w.workflow_id AND scheduled.event_type = 'ACTIVITY_SCHEDULED' "
+          + "WHERE NOT w.closed AND NOT EXISTS (SELECT 1 FROM events outcome WHERE outcome.workflow_id = scheduled.workflow_id "
+          + "AND outcome.event_type IN ('ACTIVITY_COMPLETED', 'ACTIVITY_FAILED') "
+          + "AND COALESCE(outcome.data->'activityCompleted'->>'scheduledEventId', outcome.data->'activityFailed'->>'scheduledEventId') = scheduled.event_id::text) "
+          + "ON CONFLICT DO NOTHING";
+      try (Statement st = c.createStatement()) { st.executeUpdate(backfill); }
+      return null;
+    });
   }
 
   /** Whether every table this version needs exists. */
@@ -198,7 +216,7 @@ public final class PostgresStore implements Store, AutoCloseable {
   /** Drops the Lazarus tables (tests only). */
   public void dropAll() {
     tx(c -> {
-      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts, cluster CASCADE"); }
+      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts, unresolved_activities, cluster CASCADE"); }
       return null;
     });
   }
@@ -343,6 +361,10 @@ public final class PostgresStore implements Store, AutoCloseable {
         ps.setString(1, workflowId);
         ps.executeUpdate();
       }
+      try (PreparedStatement ps = c.prepareStatement("DELETE FROM unresolved_activities WHERE workflow_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.executeUpdate();
+      }
     } else {
       try (PreparedStatement ps = c.prepareStatement(
           "DELETE FROM activity_attempts WHERE workflow_id = ? AND scheduled_event_id = ?")) {
@@ -358,6 +380,23 @@ public final class PostgresStore implements Store, AutoCloseable {
           ps.addBatch();
         }
         ps.executeBatch();
+      }
+      try (PreparedStatement add = c.prepareStatement("INSERT INTO unresolved_activities (shard_id, workflow_id, scheduled_event_id, data) VALUES (?, ?, ?, ?::jsonb) ON CONFLICT DO NOTHING");
+           PreparedStatement remove = c.prepareStatement("DELETE FROM unresolved_activities WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        for (Event event : events) {
+          if (event.type() == EventType.ACTIVITY_SCHEDULED) {
+            add.setInt(1, shard); add.setString(2, workflowId); add.setLong(3, event.eventId()); add.setString(4, EventCodec.toJson(event)); add.addBatch();
+          } else {
+            long scheduledId = switch (event.type()) {
+              case ACTIVITY_COMPLETED -> event.activityCompleted().scheduledEventId();
+              case ACTIVITY_FAILED -> event.activityFailed().scheduledEventId();
+              default -> 0;
+            };
+            if (scheduledId != 0) { remove.setString(1, workflowId); remove.setLong(2, scheduledId); remove.addBatch(); }
+          }
+        }
+        add.executeBatch();
+        remove.executeBatch();
       }
     }
   }
@@ -446,6 +485,23 @@ public final class PostgresStore implements Store, AutoCloseable {
         }
       }
       return ids;
+    });
+  }
+
+  @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String afterWorkflowId, long afterEventId, int limit) {
+    if (limit <= 0) return List.of();
+    return tx(c -> {
+      List<ScheduledActivity> out = new ArrayList<>();
+      String cursor = afterWorkflowId == null ? "" : " AND (workflow_id, scheduled_event_id) > (?, ?)";
+      try (PreparedStatement ps = c.prepareStatement("SELECT workflow_id, data::text FROM unresolved_activities WHERE shard_id = ?" + cursor + " ORDER BY workflow_id, scheduled_event_id LIMIT ?")) {
+        ps.setInt(1, shard);
+        if (afterWorkflowId == null) ps.setInt(2, limit);
+        else { ps.setString(2, afterWorkflowId); ps.setLong(3, afterEventId); ps.setInt(4, limit); }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) out.add(new ScheduledActivity(rs.getString(1), EventCodec.fromJson(rs.getString(2))));
+        }
+      }
+      return out;
     });
   }
 }

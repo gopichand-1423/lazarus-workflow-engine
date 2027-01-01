@@ -69,6 +69,7 @@ class LazarusServerTest {
     @Override public long acquireFence(int shard, String owner) { return inner.acquireFence(shard, owner); }
     @Override public long currentFence(int shard) { return inner.currentFence(shard); }
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
+    @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String after, long event, int limit) { return inner.listUnresolvedActivities(shard, after, event, limit); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled, String token) { return inner.recordAttempt(shard, fence, id, scheduled, token); }
     @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
@@ -96,6 +97,7 @@ class LazarusServerTest {
     @Override public long acquireFence(int shard, String owner) { return inner.acquireFence(shard, owner); }
     @Override public long currentFence(int shard) { return inner.currentFence(shard); }
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
+    @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String after, long event, int limit) { return inner.listUnresolvedActivities(shard, after, event, limit); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled, String token) { return inner.recordAttempt(shard, fence, id, scheduled, token); }
     @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
@@ -193,7 +195,11 @@ class LazarusServerTest {
 
   /** Repeated sweeps must not give an activity that is still queued or leased a second queue entry. */
   @Test void sweepDoesNotDuplicateALeasedActivity() throws Exception {
-    serve(new MemoryStore(), o -> o.activityLease = Duration.ofSeconds(30));
+    serve(new MemoryStore(), o -> {
+      o.activityLease = Duration.ofSeconds(30);
+      o.pollWait = Duration.ofMillis(10);
+      o.sweepEvery = Duration.ofMillis(25);
+    });
     workflowWorker(ONE_ACTIVITY);
     start("w");
     PollRequest poll = PollRequest.newBuilder().setWorkerId("p").build();
@@ -202,8 +208,9 @@ class LazarusServerTest {
       first = client.worker.pollActivityTask(poll);
     }
     assertTrue(first.getHasTask());
-    Thread.sleep(500); // several sweeps while the lease is held
-    assertFalse(client.worker.pollActivityTask(poll).getHasTask(), "the leased activity was handed out a second time");
+    for (int sweepWindow = 0; sweepWindow < 8; sweepWindow++) {
+      assertFalse(client.worker.pollActivityTask(poll).getHasTask(), "the leased activity was handed out a second time");
+    }
   }
 
   private void completesDespite(EventType lostAck, int failedReads, WorkflowFn fn) throws Exception {

@@ -116,6 +116,40 @@ public abstract class StoreContract {
     assertEquals(0, s.attemptCount("w", 6), "terminal workflow retained its pending attempt count");
   }
 
+  @Test void unresolvedActivityPagesAreBoundedOrderedAndRemoveResolvedWork() {
+    long f = fresh(0);
+    List<Event> events = new ArrayList<>();
+    events.add(started(1, "w"));
+    for (int i = 0; i < 600; i++) events.add(sched(i + 2));
+    s.appendEvents(0, f, "w", 0, events);
+    List<Store.ScheduledActivity> first = s.listUnresolvedActivities(0, null, 0, 256);
+    assertEquals(256, first.size(), "the store must honor the page bound");
+    assertEquals(2, first.get(0).event().eventId());
+    assertEquals(257, first.get(255).event().eventId());
+    List<Store.ScheduledActivity> second = s.listUnresolvedActivities(0, "w", 257, 256);
+    assertEquals(256, second.size());
+    assertEquals(258, second.get(0).event().eventId());
+    s.appendEvents(0, f, "w", 601, List.of(Event.activityCompleted(602, T0,
+        new Event.ActivityCompleted(2, new byte[] {1}))));
+    assertEquals(3, s.listUnresolvedActivities(0, null, 0, 1).getFirst().event().eventId(),
+        "resolved activities must disappear from the next indexed page");
+    assertEquals(599, countUnresolvedPages(0));
+  }
+
+  private int countUnresolvedPages(int shard) {
+    int count = 0;
+    String afterWorkflow = null;
+    long afterEvent = 0;
+    while (true) {
+      List<Store.ScheduledActivity> page = s.listUnresolvedActivities(shard, afterWorkflow, afterEvent, 73);
+      count += page.size();
+      if (page.size() < 73) return count;
+      Store.ScheduledActivity last = page.get(page.size() - 1);
+      afterWorkflow = last.workflowId();
+      afterEvent = last.event().eventId();
+    }
+  }
+
   @Test void closedWorkflowCannotGainAnotherAttempt() {
     long f = fresh(0);
     s.appendEvents(0, f, "w", 0, List.of(started(1, "w"), completed(2)));

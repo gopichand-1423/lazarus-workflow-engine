@@ -3,7 +3,7 @@ package dev.lazarus.network;
 import dev.lazarus.clock.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -26,6 +26,7 @@ public final class MemoryQueue implements TaskQueue {
   private final Clock clock;
   private final QueueFaults faults;
   private final Map<String, LinkedHashMap<String, T>> queues = new HashMap<>(); // insertion order = arrival order
+  private final Map<String, Map<String, java.util.Set<String>>> membership = new HashMap<>();
   private final String tokenPrefix;
   private long seq;
 
@@ -48,13 +49,14 @@ public final class MemoryQueue implements TaskQueue {
   @Override public synchronized void enqueue(String queue, String workflowId, byte[] payload) {
     if (faults.dropEnqueue()) return; // looks like success, exactly like a lost fire-and-forget publish
     String id = Long.toString(++seq);
-    q(queue).put(id, new T(id, workflowId, payload, 0));
+    T task = new T(id, workflowId, payload, 0);
+    q(queue).put(id, task);
+    membership.computeIfAbsent(queue, ignored -> new HashMap<>())
+        .computeIfAbsent(key(workflowId, payload), ignored -> new java.util.HashSet<>()).add(id);
   }
 
   @Override public synchronized void enqueueIfAbsent(String queue, String workflowId, byte[] payload) {
-    for (T t : q(queue).values()) {
-      if (t.workflowId.equals(workflowId) && Arrays.equals(t.payload, payload)) return;
-    }
+    if (membership.getOrDefault(queue, Map.of()).containsKey(key(workflowId, payload))) return;
     enqueue(queue, workflowId, payload);
   }
 
@@ -73,7 +75,10 @@ public final class MemoryQueue implements TaskQueue {
       Task out = new Task(t.token, t.workflowId, t.payload, t.deliveryCount);
       if (faults.duplicateOnPoll()) {
         String dupId = Long.toString(++seq);
-        tasks.put(dupId, new T(dupId, t.workflowId, t.payload, t.deliveryCount));
+        T duplicate = new T(dupId, t.workflowId, t.payload, t.deliveryCount);
+        tasks.put(dupId, duplicate);
+        membership.computeIfAbsent(queue, ignored -> new HashMap<>())
+            .computeIfAbsent(key(duplicate.workflowId, duplicate.payload), ignored -> new java.util.HashSet<>()).add(dupId);
       }
       return Optional.of(out);
     }
@@ -101,6 +106,12 @@ public final class MemoryQueue implements TaskQueue {
     T t = find(queue, token);
     if (t == null) throw new LeaseExpiredException();
     q(queue).remove(t.id);
+    String key = key(t.workflowId, t.payload);
+    Map<String, java.util.Set<String>> byTask = membership.get(queue);
+    if (byTask != null) {
+      java.util.Set<String> ids = byTask.get(key);
+      if (ids != null && ids.remove(t.id) && ids.isEmpty()) byTask.remove(key);
+    }
   }
 
   @Override public void nack(String queue, String token) { nackAfter(queue, token, Duration.ZERO); }
@@ -111,5 +122,9 @@ public final class MemoryQueue implements TaskQueue {
     t.leaseUntil = null;
     t.token = null;
     if (!delay.isZero() && !delay.isNegative()) t.visibleAt = clock.now().plus(delay);
+  }
+
+  private static String key(String workflowId, byte[] payload) {
+    return workflowId + '\u0000' + Base64.getEncoder().encodeToString(payload);
   }
 }

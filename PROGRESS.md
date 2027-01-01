@@ -1,5 +1,14 @@
 # Lazarus — Progress
 
+## Hardening Step 2B (1 Jan 2027)
+- Activity enqueue deduplication now uses a keyed membership index in `MemoryQueue`; acknowledgements remove only that task's membership entry, including when duplicate delivery is injected.
+- `MemoryStore` maintains open-workflow IDs and unresolved activity entries as workflows append. `PostgresStore` maintains unresolved activity rows transactionally with history appends and uses the `(shard_id, workflow_id, scheduled_event_id)` primary key for ordered bounded pages. Migration backfills the index from pre-existing open histories, and `dropAll` removes the new table. `LazarusServer` sweeps 256 activities per query page without loading full histories; startup recovery still rebuilds from full history. The change adds no history events or serialization changes.
+- Added shared store coverage with 600 scheduled activities, bounded 256-row pages, cursor continuation, resolution removal, and exact remaining count. Queue contract coverage still checks deduplication while queued, leased, and backing off.
+- Replaced the E2E restart test's activity-start polling sleep with a latch; retry coverage now checks each attempt's minimum backoff interval separately. The leased-activity sweep test uses repeated bounded long polls instead of a fixed 500ms sleep.
+- Offline Maven run with loopback enabled: 148 tests, 0 failures, 0 errors, 38 skipped. PostgreSQL and Toxiproxy were not configured in this workspace (`LAZARUS_PG_URL` and `LAZARUS_TOXIPROXY_URL` unset). `E2ETest`: 7/7 passed in the full run and in each of three repeated runs.
+- Requested `/tmp/lazarus-m2` command initially lacked the Maven plugin cache; copied the preloaded local cache to `/tmp/lazarus-m2` and reran successfully. The run required loopback access for gRPC tests.
+- Mutation check: removing MemoryStore's activity-completion index removal failed the new 600-activity regression test (`expected event 3, got event 2`); the mutation was reverted.
+
 ## Hardening Step 2A (1 Jan 2027)
 - Attempt-count cleanup is implemented in both stores: activity outcomes delete that activity's count and workflow terminal events clear remaining counts in the same append operation. Attempt writes are checked against the workflow's shard and closed state; Postgres serializes them with terminal appends.
 - Dispatch checks the durable shard fence after dequeuing and before returning a task. A stale shard is marked lost and its local queued task is acked; a failed ownership read nacks the task and returns the store error.
@@ -87,8 +96,7 @@ delivery counts (done). 4. Prometheus (done), then OpenTelemetry (not started). 
 2. The simulator does not exercise `LazarusServer`. Its delivery-limit check is off when network
    duplication is on (a duplicated task has its own count).
 3. Non-determinism in a worker is only logged; a workflow code exception fails the workflow.
-4. `enqueueIfAbsent` and the sweep scan linearly (quadratic with many open activities).
-5. e2e tests use wall-clock timing.
+4. E2E and server tests necessarily use real-time lease/backoff bounds for integration behavior; coordination now uses condition polling and latches where an event signal exists.
 
 ## Not implemented
 docker-compose, Grafana, OpenTelemetry, kind, per-activity timeouts, retry jitter, non-retryable errors, persisted timer service.

@@ -288,19 +288,22 @@ class E2ETest {
     Node n = node(newStore(backend), o -> o.retryBackoff = Duration.ofMillis(100));
     LazarusClient c = n.client(closer);
     AtomicInteger calls = new AtomicInteger();
+    List<Long> callTimes = new java.util.concurrent.CopyOnWriteArrayList<>();
     ActivityRegistry reg = new ActivityRegistry().register("Work", (a, in) -> {
+      callTimes.add(System.nanoTime());
       if (calls.incrementAndGet() < 3) throw new IllegalStateException("transient failure");
       return "ok".getBytes();
     });
     workers(n, Map.of("single", SINGLE), reg, 1, 1);
 
-    long began = System.nanoTime();
     start(c, "retry-1", "single", "x");
     DescribeWorkflowResponse r = await(c, "retry-1", WorkflowStatus.WORKFLOW_STATUS_COMPLETED, Duration.ofSeconds(10));
     assertEquals("ok", str(r));
     assertEquals(3, calls.get());
-    long elapsedMs = (System.nanoTime() - began) / 1_000_000;
-    assertTrue(elapsedMs >= 300, "finished in " + elapsedMs + "ms; backoff of 100ms then 200ms should take at least 300ms");
+    assertTrue(callTimes.get(1) - callTimes.get(0) >= Duration.ofMillis(100).toNanos(),
+        "second attempt started before the first 100ms backoff elapsed");
+    assertTrue(callTimes.get(2) - callTimes.get(1) >= Duration.ofMillis(200).toNanos(),
+        "third attempt started before the second 200ms backoff elapsed");
   }
 
   /**
@@ -315,22 +318,20 @@ class E2ETest {
     LazarusClient clA = a.client(closer);
 
     CountDownLatch gate = new CountDownLatch(1);
-    AtomicInteger entered = new AtomicInteger();
+    int count = 6;
+    CountDownLatch entered = new CountDownLatch(count);
     ActivityRegistry reg = new ActivityRegistry()
         .register("Hello", (act, in) -> {
-          entered.incrementAndGet();
+          entered.countDown();
           gate.await(); // the work is "in progress" until the test releases it
           return ("hello " + new String(in)).getBytes();
         })
         .register("World", (act, in) -> (new String(in) + " world").getBytes());
     Runnable stopA = workers(a, Map.of("greeter", GREETER), reg, 2, 6);
 
-    int count = 6;
     for (int i = 0; i < count; i++) start(clA, "r-" + i, "greeter", "u" + i);
-    for (long deadline = System.nanoTime() + 10_000_000_000L; entered.get() < count; ) {
-      if (System.nanoTime() > deadline) fail("only " + entered.get() + " activities started");
-      sleep(10);
-    }
+    assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS),
+        "only " + (count - entered.getCount()) + " activities started");
 
     a.close(); // the server dies with all that work in flight...
     new Thread(stopA).start(); // ...and so do its workers (stopping must not block the test)

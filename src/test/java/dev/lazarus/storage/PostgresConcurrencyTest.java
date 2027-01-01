@@ -121,14 +121,21 @@ class PostgresConcurrencyTest {
         Connection c = DriverManager.getConnection(System.getenv("LAZARUS_PG_URL"));
         Statement st = c.createStatement()) {
       long fence = s.acquireFence(0, "o");
-      s.appendEvents(0, fence, "w", 0, List.of(started("w")));
-      st.execute("DROP TABLE activity_attempts, cluster"); // the schema as it was before attempts were persisted
+      Instant at = Instant.now();
+      s.appendEvents(0, fence, "w", 0, List.of(started("w"),
+          Event.activityScheduled(2, at, new Event.ActivityScheduled("a2", "A", null, 0)),
+          Event.activityScheduled(3, at, new Event.ActivityScheduled("a3", "A", null, 0)),
+          Event.activityCompleted(4, at, new Event.ActivityCompleted(2, null))));
+      st.execute("DROP TABLE activity_attempts, cluster, unresolved_activities"); // the schema before attempt and sweep indexes existed
       assertFalse(s.schemaIsCurrent());
       s.migrate();
       s.migrate();
       assertTrue(s.schemaIsCurrent());
-      assertEquals(1, s.getHistory("w").size());
-      assertEquals(1, s.recordAttempt(0, fence, "w", 2));
+      assertEquals(4, s.getHistory("w").size());
+      assertEquals(1, s.recordAttempt(0, fence, "w", 3));
+      List<Store.ScheduledActivity> pending = s.listUnresolvedActivities(0, null, 0, 10);
+      assertEquals(1, pending.size());
+      assertEquals(3, pending.getFirst().event().eventId(), "migration must backfill unresolved scheduled events, excluding recorded outcomes");
     }
   }
 

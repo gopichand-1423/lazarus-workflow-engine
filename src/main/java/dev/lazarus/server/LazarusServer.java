@@ -354,15 +354,23 @@ public final class LazarusServer implements AutoCloseable {
 
   /** Safety net for a publish lost between "persisted" and "enqueued". */
   private void sweepOrphans() {
-    for (String id : openWorkflowIds()) {
-      List<Event> h;
+    final int pageSize = 256;
+    for (int shard : fences.keySet()) {
+      if (lost.contains(shard)) continue;
+      String afterWorkflow = null;
+      long afterEvent = 0;
       try {
-        h = o.store.getHistory(id);
-      } catch (StoreException e) {
-        continue;
+        while (true) {
+          List<Store.ScheduledActivity> page = o.store.listUnresolvedActivities(shard, afterWorkflow, afterEvent, pageSize);
+          for (Store.ScheduledActivity pending : page) enqueueActivity(pending.workflowId(), pending.event());
+          if (page.size() < pageSize) break;
+          Store.ScheduledActivity last = page.get(page.size() - 1);
+          afterWorkflow = last.workflowId();
+          afterEvent = last.event().eventId();
+        }
+      } catch (StoreException ignored) {
+        // A later sweep retries this bounded indexed query.
       }
-      Set<Long> done = resolved(h);
-      for (Event e : h) if (e.type() == EventType.ACTIVITY_SCHEDULED && !done.contains(e.eventId())) enqueueActivity(id, e);
     }
   }
 

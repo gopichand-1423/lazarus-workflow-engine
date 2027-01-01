@@ -7,6 +7,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.TreeMap;
+import java.util.Locale;
 
 /**
  * In-memory {@link Store}. It is the real implementation the deterministic
@@ -27,6 +29,8 @@ public final class MemoryStore implements Store, StoreTestHooks {
   private final Map<String, Wf> workflows = new HashMap<>();
   private final Map<Integer, long[]> shards = new HashMap<>(); // shard -> {epoch}
   private final Map<AttemptKey, Attempt> attempts = new HashMap<>();
+  private final Map<Integer, TreeSet<String>> openByShard = new HashMap<>();
+  private final Map<Integer, TreeMap<String, Event>> unresolved = new HashMap<>();
   private int shardCount;
   private final StoreFaults faults;
   private boolean noFence;
@@ -73,13 +77,24 @@ public final class MemoryStore implements Store, StoreTestHooks {
     }
     wf.events.addAll(events);
     for (Event event : events) {
+      if (event.type() == EventType.ACTIVITY_SCHEDULED) unresolved.computeIfAbsent(shard, ignored -> new TreeMap<>()).put(activityKey(workflowId, event.eventId()), event);
       if (event.type() == EventType.ACTIVITY_COMPLETED) {
+        unresolved.getOrDefault(shard, new TreeMap<>()).remove(activityKey(workflowId, event.activityCompleted().scheduledEventId()));
         attempts.remove(new AttemptKey(workflowId, event.activityCompleted().scheduledEventId()));
       } else if (event.type() == EventType.ACTIVITY_FAILED) {
+        unresolved.getOrDefault(shard, new TreeMap<>()).remove(activityKey(workflowId, event.activityFailed().scheduledEventId()));
         attempts.remove(new AttemptKey(workflowId, event.activityFailed().scheduledEventId()));
       }
     }
-    if (terminal(wf.events)) attempts.keySet().removeIf(key -> key.workflowId().equals(workflowId));
+    if (terminal(wf.events)) {
+      attempts.keySet().removeIf(key -> key.workflowId().equals(workflowId));
+      TreeMap<String, Event> pending = unresolved.get(shard);
+      if (pending != null) pending.keySet().removeIf(key -> key.startsWith(workflowId + "\u0000"));
+      TreeSet<String> open = openByShard.get(shard);
+      if (open != null) open.remove(workflowId);
+    } else {
+      openByShard.computeIfAbsent(shard, ignored -> new TreeSet<>()).add(workflowId);
+    }
     if (rec != null && fence < rec[0]) staleCommits++; // only reachable with fencing disabled
 
     if (faults.shouldFailAfterCommit("append")) throw new StoreException.Unavailable("injected: committed, ack lost");
@@ -128,12 +143,25 @@ public final class MemoryStore implements Store, StoreTestHooks {
 
   @Override public synchronized List<String> listOpenWorkflowIds(int shard) {
     if (faults.shouldFail("list")) throw new StoreException.Unavailable("injected");
-    TreeSet<String> out = new TreeSet<>();
-    workflows.forEach((id, wf) -> {
-      if (wf.shard == shard && !terminal(wf.events)) out.add(id);
-    });
-    return new ArrayList<>(out);
+    return new ArrayList<>(openByShard.getOrDefault(shard, new TreeSet<>()));
   }
+
+  @Override public synchronized List<ScheduledActivity> listUnresolvedActivities(int shard, String afterWorkflowId, long afterEventId, int limit) {
+    if (limit <= 0) return List.of();
+    if (faults.shouldFail("list")) throw new StoreException.Unavailable("injected");
+    TreeMap<String, Event> pending = unresolved.getOrDefault(shard, new TreeMap<>());
+    List<ScheduledActivity> out = new ArrayList<>(Math.min(limit, pending.size()));
+    String after = afterWorkflowId == null ? null : activityKey(afterWorkflowId, afterEventId);
+    for (Map.Entry<String, Event> entry : (after == null ? pending : pending.tailMap(after, false)).entrySet()) {
+      int split = entry.getKey().indexOf('\u0000');
+      String workflowId = entry.getKey().substring(0, split);
+      out.add(new ScheduledActivity(workflowId, entry.getValue()));
+      if (out.size() == limit) break;
+    }
+    return out;
+  }
+
+  private static String activityKey(String workflowId, long eventId) { return workflowId + "\u0000" + String.format(Locale.ROOT, "%020d", eventId); }
 
   private static boolean terminal(List<Event> events) {
     return !events.isEmpty() && events.get(events.size() - 1).type().isTerminal();

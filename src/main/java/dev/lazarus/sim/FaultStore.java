@@ -67,6 +67,11 @@ final class FaultStore implements Store, StoreTestHooks {
     return inner.listOpenWorkflowIds(shard);
   }
 
+  @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String afterWorkflowId, long afterEventId, int limit) {
+    if (sf.shouldFail("list")) throw new StoreException.Unavailable("injected");
+    return inner.listUnresolvedActivities(shard, afterWorkflowId, afterEventId, limit);
+  }
+
   private StoreTestHooks hooks(String what) {
     if (inner instanceof StoreTestHooks h) return h;
     throw new IllegalStateException("sim: the wrapped store has no " + what);

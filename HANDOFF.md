@@ -16,8 +16,11 @@ First steps:
    The Maven job in `.github/workflows/ci.yml` provisions both services and runs this suite.
 
 Where things stand: poison bug fixed; ServerMain, Demo, README, pom, CI, persisted attempt counts,
-Prometheus metrics, network fault tests, TLS + shared token and fixed-assignment sharding are done.
-The full Maven suite passed locally on Java 25 with PostgreSQL 16 and Toxiproxy on 1 Jan 2027.
+Prometheus metrics, network fault tests, TLS + shared token, fixed-assignment sharding, and Hardening Steps
+2A and 2B are done. Step 2B adds indexed bounded unresolved-activity pages and queue membership lookup,
+plus latch-based restart coordination. The current offline Maven run passed 148 tests with 0 failures and
+0 errors; 38 PostgreSQL/Toxiproxy tests skipped because those services were not configured in this workspace.
+Three repeated E2E runs each passed 7/7.
 
 Open: observe the updated CI workflow on the current code. kind/Kubernetes needs Docker (not in the sandbox). OpenTelemetry has no
 distro package. Ask me before starting new roadmap work, with options.

@@ -14,6 +14,8 @@ import java.util.List;
  * keeps writing for a while cannot corrupt history.
  */
 public interface Store {
+  /** One unresolved scheduled activity. */
+  record ScheduledActivity(String workflowId, Event event) {}
   /** Takes ownership of {@code shard}, strictly increasing its epoch. Every earlier token becomes stale. */
   /**
    * Records the number of shards if none is recorded, and returns the recorded number. A database
@@ -67,4 +69,7 @@ public interface Store {
   boolean isCurrentAttempt(String workflowId, long scheduledEventId, String leaseToken);
 
   List<String> listOpenWorkflowIds(int shard);
+
+  /** Returns at most {@code limit} unresolved activities for this shard in stable workflow/event order. */
+  List<ScheduledActivity> listUnresolvedActivities(int shard, String afterWorkflowId, long afterEventId, int limit);
 }
