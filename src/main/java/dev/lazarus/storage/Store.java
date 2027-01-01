@@ -14,7 +14,15 @@ import java.util.List;
  * keeps writing for a while cannot corrupt history.
  */
 public interface Store {
+  /** One unresolved scheduled activity. */
+  record ScheduledActivity(String workflowId, Event event) {}
   /** Takes ownership of {@code shard}, strictly increasing its epoch. Every earlier token becomes stale. */
+  /**
+   * Records the number of shards if none is recorded, and returns the recorded number. A database
+   * that already has shards from before the number was recorded has 1.
+   */
+  int claimShardCount(int proposed);
+
   long acquireFence(int shard, String owner);
 
   /** The shard's current epoch, or 0 if never acquired. */
@@ -41,12 +49,27 @@ public interface Store {
   /** Ids of workflows ON THIS SHARD with no terminal event yet, ascending. */
   /**
    * Durably counts one more attempt at an activity and returns the new total. Fenced like
-   * {@link #appendEvents}. An Unavailable MAY have counted: do not start the attempt.
+   * {@link #appendEvents}; a known workflow must be open and on {@code shard}. An Unavailable
+   * MAY have counted: do not start the attempt.
+   * @throws StoreException.StaleFence if this owner has been replaced
+   * @throws StoreException.ShardMismatch if the workflow belongs to a different shard
+   * @throws StoreException.WorkflowClosed if the workflow is already terminal
    */
   int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId);
+
+  /** Records an attempt together with the queue token handed to its worker. */
+  default int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId, String leaseToken) {
+    return recordAttempt(shard, fence, workflowId, scheduledEventId);
+  }
 
   /** Attempts recorded so far; 0 if none. */
   int attemptCount(String workflowId, long scheduledEventId);
 
+  /** True only while {@code leaseToken} belongs to the latest recorded attempt. */
+  boolean isCurrentAttempt(String workflowId, long scheduledEventId, String leaseToken);
+
   List<String> listOpenWorkflowIds(int shard);
+
+  /** Returns at most {@code limit} unresolved activities for this shard in stable workflow/event order. */
+  List<ScheduledActivity> listUnresolvedActivities(int shard, String afterWorkflowId, long afterEventId, int limit);
 }

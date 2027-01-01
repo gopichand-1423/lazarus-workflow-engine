@@ -7,7 +7,8 @@ GRPC := $(J)/grpc-api.jar $(J)/grpc-core.jar $(J)/grpc-context.jar $(J)/grpc-net
         $(J)/grpc-protobuf.jar $(J)/grpc-protobuf-lite.jar $(J)/grpc-stub.jar
 NETTY := $(J)/netty-buffer.jar $(J)/netty-codec.jar $(J)/netty-codec-http.jar $(J)/netty-codec-http2.jar \
          $(J)/netty-common.jar $(J)/netty-handler.jar $(J)/netty-handler-proxy.jar $(J)/netty-codec-socks.jar \
-         $(J)/netty-resolver.jar $(J)/netty-transport.jar $(J)/netty-transport-native-unix-common.jar
+         $(J)/netty-resolver.jar $(J)/netty-transport.jar $(J)/netty-transport-native-unix-common.jar \
+         $(J)/netty-tcnative.jar
 MISC := $(J)/protobuf.jar $(J)/guava.jar $(J)/jsr305.jar $(J)/perfmark-api.jar \
         $(J)/geronimo-annotation-1.3-spec.jar $(J)/error-prone-annotations.jar $(J)/animal-sniffer-annotations.jar
 JSON := $(J)/jackson-core.jar $(J)/jackson-databind.jar $(J)/jackson-annotations.jar

@@ -15,7 +15,7 @@ only new events; the server appends them under its fencing token with optimistic
 (`expected_version`). Activity results and timer fires are recorded **by the server** as plain events, then a
 workflow task is queued; the worker's replay delivers them in recorded order.
 
-## Components (47 main source files)
+## Components (54 main source files)
 | Package | Files | Responsibility |
 |---|---|---|
 | `clock` | Clock, RealClock, VirtualClock | time seam; virtual clock only moves via `advanceTo` |
@@ -93,3 +93,7 @@ Every tick rebuilds `Execution` from stored history. Faults: store Unavailable, 
 worker crash after running body, failover. `FaultStore` applies the same faults around any Store (e.g. Postgres) drawing from
 the RNG at the same points as `MemoryStore`'s internal injector ⇒ a seed must be **byte-identical** on both stores (differential test).
 Stops at first hard violation (accepted stale-fence write). `Simulator.verifyDeterminism` runs a config twice and compares histories.
+
+## Shards
+A workflow's shard is `Sharding.of(id, count)`. A server holds one fencing token per shard it serves and
+recovers only those. `sdk/ShardRouter` routes clients; workers run against every server.

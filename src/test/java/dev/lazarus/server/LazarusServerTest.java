@@ -25,6 +25,7 @@ import dev.lazarus.sdk.ActivityRunner;
 import dev.lazarus.sdk.LazarusClient;
 import dev.lazarus.sdk.WorkflowWorker;
 import dev.lazarus.storage.MemoryStore;
+import dev.lazarus.storage.PostgresStore;
 import dev.lazarus.storage.Store;
 import dev.lazarus.storage.StoreException;
 import dev.lazarus.storage.StoreFaults;
@@ -46,6 +47,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import java.util.stream.Stream;
 
 /** Server behaviour that needs precisely placed storage faults or a precisely timed sweep. */
 class LazarusServerTest {
@@ -65,8 +69,12 @@ class LazarusServerTest {
     @Override public long acquireFence(int shard, String owner) { return inner.acquireFence(shard, owner); }
     @Override public long currentFence(int shard) { return inner.currentFence(shard); }
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
+    @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String after, long event, int limit) { return inner.listUnresolvedActivities(shard, after, event, limit); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
+    @Override public int recordAttempt(int shard, long fence, String id, long scheduled, String token) { return inner.recordAttempt(shard, fence, id, scheduled, token); }
     @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
+    @Override public boolean isCurrentAttempt(String id, long scheduled, String token) { return inner.isCurrentAttempt(id, scheduled, token); }
+    @Override public int claimShardCount(int proposed) { return inner.claimShardCount(proposed); }
 
     @Override public void appendEvents(int shard, long fence, String id, long version, List<Event> events) {
       inner.appendEvents(shard, fence, id, version, events);
@@ -89,8 +97,12 @@ class LazarusServerTest {
     @Override public long acquireFence(int shard, String owner) { return inner.acquireFence(shard, owner); }
     @Override public long currentFence(int shard) { return inner.currentFence(shard); }
     @Override public List<String> listOpenWorkflowIds(int shard) { return inner.listOpenWorkflowIds(shard); }
+    @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String after, long event, int limit) { return inner.listUnresolvedActivities(shard, after, event, limit); }
     @Override public int recordAttempt(int shard, long fence, String id, long scheduled) { return inner.recordAttempt(shard, fence, id, scheduled); }
+    @Override public int recordAttempt(int shard, long fence, String id, long scheduled, String token) { return inner.recordAttempt(shard, fence, id, scheduled, token); }
     @Override public int attemptCount(String id, long scheduled) { return inner.attemptCount(id, scheduled); }
+    @Override public boolean isCurrentAttempt(String id, long scheduled, String token) { return inner.isCurrentAttempt(id, scheduled, token); }
+    @Override public int claimShardCount(int proposed) { return inner.claimShardCount(proposed); }
     @Override public List<Event> getHistory(String id) { return inner.getHistory(id); }
 
     @Override public void appendEvents(int shard, long fence, String id, long version, List<Event> events) {
@@ -105,6 +117,7 @@ class LazarusServerTest {
   }
 
   private final List<AutoCloseable> closer = new ArrayList<>();
+  private final List<AutoCloseable> stores = new ArrayList<>();
   private LazarusClient client;
 
   private LazarusServer server;
@@ -156,6 +169,21 @@ class LazarusServerTest {
 
   @AfterEach void cleanup() throws Exception {
     for (int i = closer.size() - 1; i >= 0; i--) closer.get(i).close();
+    for (int i = stores.size() - 1; i >= 0; i--) stores.get(i).close();
+  }
+
+  static Stream<String> backends() {
+    String url = System.getenv("LAZARUS_PG_URL");
+    return url == null || url.isBlank() ? Stream.of("memory") : Stream.of("memory", "postgres");
+  }
+
+  private Store newBackend(String backend) {
+    if (backend.equals("memory")) return new MemoryStore();
+    PostgresStore store = new PostgresStore(System.getenv("LAZARUS_PG_URL"));
+    store.dropAll();
+    store.migrate();
+    stores.add(store);
+    return store;
   }
 
   private static final WorkflowFn ONE_ACTIVITY = (ctx, in) -> ctx.executeActivity("Work", in).get(ctx);
@@ -167,7 +195,11 @@ class LazarusServerTest {
 
   /** Repeated sweeps must not give an activity that is still queued or leased a second queue entry. */
   @Test void sweepDoesNotDuplicateALeasedActivity() throws Exception {
-    serve(new MemoryStore(), o -> o.activityLease = Duration.ofSeconds(30));
+    serve(new MemoryStore(), o -> {
+      o.activityLease = Duration.ofSeconds(30);
+      o.pollWait = Duration.ofMillis(10);
+      o.sweepEvery = Duration.ofMillis(25);
+    });
     workflowWorker(ONE_ACTIVITY);
     start("w");
     PollRequest poll = PollRequest.newBuilder().setWorkerId("p").build();
@@ -176,8 +208,9 @@ class LazarusServerTest {
       first = client.worker.pollActivityTask(poll);
     }
     assertTrue(first.getHasTask());
-    Thread.sleep(500); // several sweeps while the lease is held
-    assertFalse(client.worker.pollActivityTask(poll).getHasTask(), "the leased activity was handed out a second time");
+    for (int sweepWindow = 0; sweepWindow < 8; sweepWindow++) {
+      assertFalse(client.worker.pollActivityTask(poll).getHasTask(), "the leased activity was handed out a second time");
+    }
   }
 
   private void completesDespite(EventType lostAck, int failedReads, WorkflowFn fn) throws Exception {
@@ -266,7 +299,7 @@ class LazarusServerTest {
     assertEquals(appends, metric("lazarus_history_append_duration_seconds_bucket{le=\"+Inf\"}"));
     assertTrue(appends >= 4, "appends: " + appends);
     assertEquals(0, metric("lazarus_queue_tasks{queue=\"activity\"}"));
-    assertEquals(0, metric("lazarus_server_fenced"));
+    assertEquals(0, metric("lazarus_server_fenced{shard=\"0\"}"));
   }
 
   @Test void metricsShowExhaustionAndAFencedServer() throws Exception {
@@ -287,7 +320,7 @@ class LazarusServerTest {
     assertEquals(1, metric("lazarus_activity_reattempts_total"));
     store.acquireFence(0, "someone-else");
     assertThrows(StatusRuntimeException.class, () -> start("x"));
-    assertEquals(1, metric("lazarus_server_fenced"));
+    assertEquals(1, metric("lazarus_server_fenced{shard=\"0\"}"));
     assertEquals(1, metric("lazarus_history_append_failures_total{reason=\"stale_fence\"}"));
   }
 
@@ -300,7 +333,7 @@ class LazarusServerTest {
     HttpResponse<String> ok = http.send(HttpRequest.newBuilder(URI.create(base + "/metrics")).build(), HttpResponse.BodyHandlers.ofString());
     assertEquals(200, ok.statusCode());
     assertEquals("text/plain; version=0.0.4; charset=utf-8", ok.headers().firstValue("content-type").orElseThrow());
-    assertTrue(ok.body().contains("# TYPE lazarus_fencing_token gauge\nlazarus_fencing_token 1\n"), ok.body());
+    assertTrue(ok.body().contains("# TYPE lazarus_fencing_token gauge\nlazarus_fencing_token{shard=\"0\"} 1\n"), ok.body());
     assertEquals(404, http.send(HttpRequest.newBuilder(URI.create(base + "/metricsx")).build(), HttpResponse.BodyHandlers.discarding()).statusCode());
   }
 
@@ -326,13 +359,18 @@ class LazarusServerTest {
   }
 
   private void reportFailure(ActivityTask t) {
-    client.worker.respondActivityFailed(RespondActivityFailedRequest.newBuilder()
-        .setToken(t.getToken()).setWorkflowId(t.getWorkflowId()).setScheduledEventId(t.getScheduledEventId()).setError("boom").build());
+    reportFailure(t, "boom");
   }
 
-  /** Attempts are persisted: a takeover does not give a poison activity a fresh budget. */
-  @Test void takeoverDoesNotResetTheAttemptCount() throws Exception {
-    MemoryStore store = new MemoryStore();
+  private void reportFailure(ActivityTask t, String message) {
+    client.worker.respondActivityFailed(RespondActivityFailedRequest.newBuilder()
+        .setToken(t.getToken()).setWorkflowId(t.getWorkflowId()).setScheduledEventId(t.getScheduledEventId()).setError(message).build());
+  }
+
+  /** Attempts and the final worker report stay accurate when a replacement server recovers the activity. */
+  @ParameterizedTest @MethodSource("backends")
+  void takeoverPreservesAttemptNumberAndFailureReport(String backend) throws Exception {
+    Store store = newBackend(backend);
     Consumer<LazarusServer.Options> two = o -> {
       o.defaultMaxAttempts = 2;
       o.activityLease = Duration.ofMillis(150);
@@ -342,12 +380,70 @@ class LazarusServerTest {
     start("w");
     assertEquals(1, pollActivity(POLL).getAttempt());
     takeOver(store, two);
-    assertEquals(2, pollActivity(POLL).getAttempt());
-    takeOver(store, two);
-    for (long end = System.nanoTime() + 5_000_000_000L; !has(store, EventType.ACTIVITY_FAILED); ) {
-      assertFalse(client.worker.pollActivityTask(POLL).getHasTask(), "a third attempt was handed out");
-      assertTrue(System.nanoTime() < end, "the activity was never declared failed");
+    ActivityTask second = pollActivity(POLL);
+    assertEquals(2, second.getAttempt());
+    reportFailure(second, "failure from recovered attempt 2");
+    Event failed = store.getHistory("w").stream().filter(e -> e.type() == EventType.ACTIVITY_FAILED).findFirst().orElseThrow();
+    assertEquals("failure from recovered attempt 2", failed.activityFailed().error());
+    assertEquals(0, store.attemptCount("w", second.getScheduledEventId()), "resolved attempt count was not cleaned");
+  }
+
+  @ParameterizedTest @MethodSource("backends")
+  void replacementAcceptsFailureFromTheStillCurrentLastAttempt(String backend) throws Exception {
+    Store store = newBackend(backend);
+    Consumer<LazarusServer.Options> one = o -> {
+      o.defaultMaxAttempts = 1;
+      o.activityLease = Duration.ofSeconds(2);
+    };
+    serve(store, one);
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    ActivityTask last = pollActivity(POLL);
+    takeOver(store, one);
+
+    reportFailure(last, "failure returned after server takeover");
+    Event failed = store.getHistory("w").stream().filter(e -> e.type() == EventType.ACTIVITY_FAILED).findFirst().orElseThrow();
+    assertEquals("failure returned after server takeover", failed.activityFailed().error());
+    assertEquals(0, store.attemptCount("w", last.getScheduledEventId()));
+  }
+
+  @ParameterizedTest @MethodSource("backends")
+  void takeoverGraceStartsWhenTheExhaustedAttemptIsFirstObserved(String backend) throws Exception {
+    Store store = newBackend(backend);
+    Duration lease = Duration.ofMillis(500);
+    Consumer<LazarusServer.Options> one = o -> {
+      o.defaultMaxAttempts = 1;
+      o.activityLease = lease;
+      o.pollWait = Duration.ofMillis(80);
+    };
+    serve(store, one);
+    workflowWorker(ONE_ACTIVITY);
+    start("w");
+    assertEquals(1, pollActivity(POLL).getAttempt());
+
+    takeOver(store, one);
+    Thread.sleep(lease.toMillis() + 100); // startup and recovery used the old boot-relative grace period
+    assertFalse(client.worker.pollActivityTask(POLL).getHasTask(), "the exhausted activity was handed out again");
+    assertFalse(has(store, EventType.ACTIVITY_FAILED), "grace elapsed before this server first inspected the attempt");
+
+    long end = System.nanoTime() + Duration.ofSeconds(3).toNanos();
+    while (!has(store, EventType.ACTIVITY_FAILED) && System.nanoTime() < end) {
+      client.worker.pollActivityTask(POLL);
+      Thread.sleep(20);
     }
+    assertTrue(has(store, EventType.ACTIVITY_FAILED), "the exhausted activity was never failed after its grace period");
+  }
+
+  @Test void ownershipReadFailureDoesNotDropADequeuedTask() throws Exception {
+    AtomicInteger failed = new AtomicInteger();
+    MemoryStore store = new MemoryStore(op -> op.equals("current_fence") && failed.compareAndSet(0, 1));
+    serve(store, null);
+    start("w");
+
+    StatusRuntimeException unavailable = assertThrows(StatusRuntimeException.class,
+        () -> client.worker.pollWorkflowTask(POLL));
+    assertEquals(Status.Code.UNAVAILABLE, unavailable.getStatus().getCode());
+    assertTrue(client.worker.pollWorkflowTask(POLL).getHasTask(), "task was not nacked after the ownership read failed");
   }
 
   /** The previous server's last attempt may still be running: it gets a lease period to report. */

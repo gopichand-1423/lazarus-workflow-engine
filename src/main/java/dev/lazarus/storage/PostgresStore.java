@@ -35,7 +35,23 @@ public final class PostgresStore implements Store, AutoCloseable {
           workflow_id        text    NOT NULL,
           scheduled_event_id bigint  NOT NULL,
           attempts           integer NOT NULL CHECK (attempts > 0),
+          attempt_token      text,
           PRIMARY KEY (workflow_id, scheduled_event_id)
+      );
+      ALTER TABLE activity_attempts ADD COLUMN IF NOT EXISTS attempt_token text;
+      CREATE TABLE IF NOT EXISTS unresolved_activities (
+          shard_id integer NOT NULL,
+          workflow_id text NOT NULL,
+          scheduled_event_id bigint NOT NULL,
+          data jsonb NOT NULL,
+          PRIMARY KEY (shard_id, workflow_id, scheduled_event_id)
+      );
+      """;
+
+  private static final String CLUSTER_TABLE = """
+      CREATE TABLE IF NOT EXISTS cluster (
+          only_row    boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+          shard_count integer NOT NULL CHECK (shard_count > 0)
       );
       """;
 
@@ -60,7 +76,7 @@ public final class PostgresStore implements Store, AutoCloseable {
           data        jsonb  NOT NULL,
           PRIMARY KEY (workflow_id, event_id)
       ) PARTITION BY HASH (workflow_id);
-      """ + partitions() + ATTEMPTS_TABLE;
+      """ + partitions() + ATTEMPTS_TABLE + CLUSTER_TABLE;
 
   private static String partitions() {
     StringBuilder sb = new StringBuilder();
@@ -138,7 +154,7 @@ public final class PostgresStore implements Store, AutoCloseable {
       if (c.isClosed()) return;
       c.rollback(); // never hand back a connection with an open transaction
       if (!idle.offer(c)) close(c);
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException | AssertionError e) {
       close(c);
     } finally {
       permits.release();
@@ -146,7 +162,16 @@ public final class PostgresStore implements Store, AutoCloseable {
   }
 
   private static void close(Connection c) {
-    try { c.close(); } catch (SQLException ignored) { /* already broken */ }
+    try { c.close(); } catch (SQLException | RuntimeException | AssertionError ignored) { /* already broken */ }
+  }
+
+  /** A driver assertion during I/O means the connection cannot safely return to the pool. */
+  private void discard(Connection c) {
+    try {
+      close(c);
+    } finally {
+      permits.release();
+    }
   }
 
   @Override public void close() {
@@ -163,6 +188,12 @@ public final class PostgresStore implements Store, AutoCloseable {
       return out;
     } catch (SQLException e) {
       throw new StoreException.Unavailable(e.getMessage(), e);
+    } catch (AssertionError e) {
+      if (c != null) {
+        discard(c);
+        c = null;
+      }
+      throw new StoreException.Unavailable("PostgreSQL driver failed during store operation", e);
     } finally {
       if (c != null) release(c);
     }
@@ -173,22 +204,34 @@ public final class PostgresStore implements Store, AutoCloseable {
 
   /** Creates the schema, or adds what an older one lacks. Safe to run again. */
   public void migrate() {
-    String sql = queryScalar("SELECT to_regclass('shards')") == null ? SCHEMA : ATTEMPTS_TABLE;
+    String sql = queryScalar("SELECT to_regclass('shards')") == null ? SCHEMA : ATTEMPTS_TABLE + CLUSTER_TABLE;
     tx(c -> {
       try (Statement st = c.createStatement()) { st.execute(sql); }
+      return null;
+    });
+    tx(c -> {
+      String backfill = "INSERT INTO unresolved_activities (shard_id, workflow_id, scheduled_event_id, data) "
+          + "SELECT w.shard_id, scheduled.workflow_id, scheduled.event_id, scheduled.data FROM workflows w "
+          + "JOIN events scheduled ON scheduled.workflow_id = w.workflow_id AND scheduled.event_type = 'ACTIVITY_SCHEDULED' "
+          + "WHERE NOT w.closed AND NOT EXISTS (SELECT 1 FROM events outcome WHERE outcome.workflow_id = scheduled.workflow_id "
+          + "AND outcome.event_type IN ('ACTIVITY_COMPLETED', 'ACTIVITY_FAILED') "
+          + "AND COALESCE(outcome.data->'activityCompleted'->>'scheduledEventId', outcome.data->'activityFailed'->>'scheduledEventId') = scheduled.event_id::text) "
+          + "ON CONFLICT DO NOTHING";
+      try (Statement st = c.createStatement()) { st.executeUpdate(backfill); }
       return null;
     });
   }
 
   /** Whether every table this version needs exists. */
   public boolean schemaIsCurrent() {
-    return queryScalar("SELECT to_regclass('shards')") != null && queryScalar("SELECT to_regclass('activity_attempts')") != null;
+    return queryScalar("SELECT to_regclass('shards')") != null && queryScalar("SELECT to_regclass('activity_attempts')") != null
+        && queryScalar("SELECT to_regclass('cluster')") != null;
   }
 
   /** Drops the Lazarus tables (tests only). */
   public void dropAll() {
     tx(c -> {
-      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts CASCADE"); }
+      try (Statement st = c.createStatement()) { st.execute("DROP TABLE IF EXISTS events, workflows, shards, activity_attempts, unresolved_activities, cluster CASCADE"); }
       return null;
     });
   }
@@ -203,6 +246,20 @@ public final class PostgresStore implements Store, AutoCloseable {
   }
 
   // ----------------------------------------------------------- Store
+
+  @Override public int claimShardCount(int proposed) {
+    return tx(c -> {
+      try (PreparedStatement ps = c.prepareStatement("INSERT INTO cluster (shard_count) "
+          + "SELECT CASE WHEN EXISTS (SELECT 1 FROM shards) THEN 1 ELSE ? END ON CONFLICT DO NOTHING")) {
+        ps.setInt(1, proposed);
+        ps.executeUpdate();
+      }
+      try (PreparedStatement ps = c.prepareStatement("SELECT shard_count FROM cluster"); ResultSet rs = ps.executeQuery()) {
+        rs.next();
+        return rs.getInt(1);
+      }
+    });
+  }
 
   @Override public long acquireFence(int shard, String owner) {
     return tx(c -> {
@@ -250,6 +307,12 @@ public final class PostgresStore implements Store, AutoCloseable {
       throw e;
     } catch (SQLException e) {
       throw new StoreException.Unavailable(e.getMessage(), e);
+    } catch (AssertionError e) {
+      if (c != null) {
+        discard(c);
+        c = null;
+      }
+      throw new StoreException.Unavailable("PostgreSQL driver failed during history append", e);
     } finally {
       if (c != null) release(c); // rolls back anything uncommitted, releasing the row locks
     }
@@ -304,9 +367,8 @@ public final class PostgresStore implements Store, AutoCloseable {
         ps.setLong(2, ev.eventId());
         ps.setString(3, ev.type().name());
         ps.setString(4, EventCodec.toJson(ev));
-        ps.addBatch();
+        ps.executeUpdate();
       }
-      ps.executeBatch();
     }
     try (PreparedStatement ps = c.prepareStatement("UPDATE workflows SET version = ?, closed = ? WHERE workflow_id = ?")) {
       ps.setLong(1, expectedVersion + events.size());
@@ -314,9 +376,53 @@ public final class PostgresStore implements Store, AutoCloseable {
       ps.setString(3, workflowId);
       ps.executeUpdate();
     }
+    if (events.get(events.size() - 1).type().isTerminal()) {
+      try (PreparedStatement ps = c.prepareStatement("DELETE FROM activity_attempts WHERE workflow_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.executeUpdate();
+      }
+      try (PreparedStatement ps = c.prepareStatement("DELETE FROM unresolved_activities WHERE workflow_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.executeUpdate();
+      }
+    } else {
+      try (PreparedStatement ps = c.prepareStatement(
+          "DELETE FROM activity_attempts WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        for (Event event : events) {
+          long scheduledId = switch (event.type()) {
+            case ACTIVITY_COMPLETED -> event.activityCompleted().scheduledEventId();
+            case ACTIVITY_FAILED -> event.activityFailed().scheduledEventId();
+            default -> 0;
+          };
+          if (scheduledId == 0) continue;
+          ps.setString(1, workflowId);
+          ps.setLong(2, scheduledId);
+          ps.executeUpdate();
+        }
+      }
+      try (PreparedStatement add = c.prepareStatement("INSERT INTO unresolved_activities (shard_id, workflow_id, scheduled_event_id, data) VALUES (?, ?, ?, ?::jsonb) ON CONFLICT DO NOTHING");
+           PreparedStatement remove = c.prepareStatement("DELETE FROM unresolved_activities WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        for (Event event : events) {
+          if (event.type() == EventType.ACTIVITY_SCHEDULED) {
+            add.setInt(1, shard); add.setString(2, workflowId); add.setLong(3, event.eventId()); add.setString(4, EventCodec.toJson(event)); add.executeUpdate();
+          } else {
+            long scheduledId = switch (event.type()) {
+              case ACTIVITY_COMPLETED -> event.activityCompleted().scheduledEventId();
+              case ACTIVITY_FAILED -> event.activityFailed().scheduledEventId();
+              default -> 0;
+            };
+            if (scheduledId != 0) { remove.setString(1, workflowId); remove.setLong(2, scheduledId); remove.executeUpdate(); }
+          }
+        }
+      }
+    }
   }
 
   @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId) {
+    return recordAttempt(shard, fence, workflowId, scheduledEventId, null);
+  }
+
+  @Override public int recordAttempt(int shard, long fence, String workflowId, long scheduledEventId, String leaseToken) {
     return tx(c -> {
       // FOR SHARE for the same reason as in appendEvents: a takeover must wait for us.
       try (PreparedStatement ps = c.prepareStatement("SELECT epoch FROM shards WHERE shard_id = ? FOR SHARE")) {
@@ -325,11 +431,22 @@ public final class PostgresStore implements Store, AutoCloseable {
           if (!rs.next() || fence < rs.getLong(1)) throw new StoreException.StaleFence();
         }
       }
+      try (PreparedStatement ps = c.prepareStatement("SELECT shard_id, closed FROM workflows WHERE workflow_id = ? FOR UPDATE")) {
+        ps.setString(1, workflowId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            if (rs.getInt(1) != shard) throw new StoreException.ShardMismatch();
+            if (rs.getBoolean(2)) throw new StoreException.WorkflowClosed();
+          }
+        }
+      }
       try (PreparedStatement ps = c.prepareStatement(
-          "INSERT INTO activity_attempts (workflow_id, scheduled_event_id, attempts) VALUES (?, ?, 1) "
-              + "ON CONFLICT (workflow_id, scheduled_event_id) DO UPDATE SET attempts = activity_attempts.attempts + 1 RETURNING attempts")) {
+          "INSERT INTO activity_attempts (workflow_id, scheduled_event_id, attempts, attempt_token) VALUES (?, ?, 1, ?) "
+              + "ON CONFLICT (workflow_id, scheduled_event_id) DO UPDATE SET attempts = activity_attempts.attempts + 1, "
+              + "attempt_token = EXCLUDED.attempt_token RETURNING attempts")) {
         ps.setString(1, workflowId);
         ps.setLong(2, scheduledEventId);
+        ps.setString(3, leaseToken);
         try (ResultSet rs = ps.executeQuery()) {
           rs.next();
           return rs.getInt(1);
@@ -344,6 +461,18 @@ public final class PostgresStore implements Store, AutoCloseable {
         ps.setString(1, workflowId);
         ps.setLong(2, scheduledEventId);
         try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getInt(1) : 0; }
+      }
+    });
+  }
+
+  @Override public boolean isCurrentAttempt(String workflowId, long scheduledEventId, String leaseToken) {
+    if (leaseToken == null) return false;
+    return tx(c -> {
+      try (PreparedStatement ps = c.prepareStatement(
+          "SELECT attempt_token FROM activity_attempts WHERE workflow_id = ? AND scheduled_event_id = ?")) {
+        ps.setString(1, workflowId);
+        ps.setLong(2, scheduledEventId);
+        try (ResultSet rs = ps.executeQuery()) { return rs.next() && leaseToken.equals(rs.getString(1)); }
       }
     });
   }
@@ -373,6 +502,23 @@ public final class PostgresStore implements Store, AutoCloseable {
         }
       }
       return ids;
+    });
+  }
+
+  @Override public List<ScheduledActivity> listUnresolvedActivities(int shard, String afterWorkflowId, long afterEventId, int limit) {
+    if (limit <= 0) return List.of();
+    return tx(c -> {
+      List<ScheduledActivity> out = new ArrayList<>();
+      String cursor = afterWorkflowId == null ? "" : " AND (workflow_id, scheduled_event_id) > (?, ?)";
+      try (PreparedStatement ps = c.prepareStatement("SELECT workflow_id, data::text FROM unresolved_activities WHERE shard_id = ?" + cursor + " ORDER BY workflow_id, scheduled_event_id LIMIT ?")) {
+        ps.setInt(1, shard);
+        if (afterWorkflowId == null) ps.setInt(2, limit);
+        else { ps.setString(2, afterWorkflowId); ps.setLong(3, afterEventId); ps.setInt(4, limit); }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) out.add(new ScheduledActivity(rs.getString(1), EventCodec.fromJson(rs.getString(2))));
+        }
+      }
+      return out;
     });
   }
 }

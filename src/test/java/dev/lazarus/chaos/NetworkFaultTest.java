@@ -189,11 +189,30 @@ class NetworkFaultTest {
 
   /** Cuts, resets and latency on both links while workflows run; all must finish, each step recorded once. */
   @Test void workflowsSurviveAStormOfNetworkFaults() throws Exception {
-    try (Toxiproxy database = new Toxiproxy(5432);
+    try (PostgresStore observer = new PostgresStore(DIRECT);
+        Toxiproxy database = new Toxiproxy(5432);
         Cluster a = new Cluster(through(database));
         Toxiproxy network = new Toxiproxy(a.port());
         LazarusClient starter = LazarusClient.connect("127.0.0.1", a.port())) { // not through the faults
       a.startWorkers(network.port);
+      database.latency("upstream", 700);
+      Call disrupted = Call.start(() -> starter.frontend.startWorkflow(StartWorkflowRequest.newBuilder()
+          .setWorkflowId("w0").setWorkflowType("t").build()));
+      String openAppend = "SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction' AND query LIKE '%FOR SHARE%'";
+      long appendDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+      while (observer.queryScalar(openAppend).equals("0")) {
+        assertTrue(System.nanoTime() < appendDeadline, "the probe append never opened its transaction");
+        Thread.sleep(10);
+      }
+      database.down(); // cut the server off after its fence read and before its history insert
+      Throwable failure = disrupted.failedWithin(15);
+      assertTrue(failure instanceof StatusRuntimeException, "append returned unexpectedly: " + failure);
+      assertEquals(Status.Code.UNAVAILABLE, ((StatusRuntimeException) failure).getStatus().getCode());
+      assertTrue(failedWriteCount(a.core) > 0, "the coordinated in-flight append was not counted as unavailable");
+      database.up();
+      database.remove("latency-upstream");
+      start(starter, "w0"); // the uncertain failed start can be retried after the database returns
+
       Random random = new Random(1); // the fault schedule repeats; thread timing does not
       for (int i = 0; i < 25; i++) {
         start(starter, "w" + i); // so that its writes meet the fault that follows
@@ -210,11 +229,14 @@ class NetworkFaultTest {
         for (int i = 0; i < 25; i++) assertCompletedOnce(direct, "w" + i);
       }
       // Guards against a vacuous pass: the faults must have reached the server's writes.
-      long failedWrites = a.core.renderMetrics().lines()
-          .filter(l -> l.startsWith("lazarus_history_append_failures_total{reason=\"unavailable\"}"))
-          .mapToLong(l -> Long.parseLong(l.substring(l.lastIndexOf(' ') + 1))).sum();
-      assertTrue(failedWrites > 0, "no write was disrupted");
+      assertTrue(failedWriteCount(a.core) > 0, "no write was disrupted");
     }
+  }
+
+  private static long failedWriteCount(LazarusServer server) {
+    return server.renderMetrics().lines()
+        .filter(l -> l.startsWith("lazarus_history_append_failures_total{reason=\"unavailable\"}"))
+        .mapToLong(l -> Long.parseLong(l.substring(l.lastIndexOf(' ') + 1))).sum();
   }
 
   /** The old server loses its database, is replaced, then gets the database back. It must not write. */
@@ -238,7 +260,7 @@ class NetworkFaultTest {
             () -> old.client.worker.respondActivityCompleted(report));
         assertEquals(Status.Code.UNAVAILABLE, refused.getStatus().getCode(), refused.getMessage());
         assertEquals(before, direct.getHistory("w").size(), "the replaced server wrote to history");
-        assertTrue(old.core.renderMetrics().contains("lazarus_server_fenced 1"), "the old server does not know it was replaced");
+        assertTrue(old.core.renderMetrics().contains("lazarus_server_fenced{shard=\"0\"} 1"), "the old server does not know it was replaced");
         next.startWorkers(next.port());
         assertCompletedOnce(direct, "w");
       }
