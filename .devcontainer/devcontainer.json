@@ -1,15 +1,15 @@
 {
   "name": "Lazarus Workflow Engine",
-  "image": "mcr.microsoft.com/devcontainers/java:25",
+  "image": "mcr.microsoft.com/devcontainers/java:25-bookworm",
   "features": {
     "ghcr.io/devcontainers/features/java:1": {
       "version": "none",
       "installMaven": true
     },
     "ghcr.io/devcontainers/features/node:1": {
-      "version": "latest"
+      "version": "22"
     },
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+    "ghcr.io/devcontainers/features/docker-in-docker:4": {}
   },
   "postCreateCommand": "npm install -g @openai/codex",
   "forwardPorts": [1455, 5173, 8080, 9090],
