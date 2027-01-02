@@ -1,0 +1,36 @@
+# For local evaluation only: the server is plaintext and unauthenticated, so the ports are
+# published on the host's loopback interface and nowhere else.
+services:
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
+    environment:
+      POSTGRES_USER: lazarus
+      POSTGRES_PASSWORD: lazarus
+      POSTGRES_DB: lazarus
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the temporary server that initialises a new database listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "lazarus", "-d", "lazarus"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  lazarus:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - --pg-url=jdbc:postgresql://postgres:5432/lazarus?user=lazarus&password=lazarus
+      - --migrate
+      - --port=7233
+      - --metrics-port=9464
+      - --metrics-host=0.0.0.0
+    ports:
+      - "127.0.0.1:7233:7233"
+      - "127.0.0.1:9464:9464"
+
+volumes:
+  pgdata:

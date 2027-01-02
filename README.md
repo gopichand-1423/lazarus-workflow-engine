@@ -40,6 +40,19 @@ make demo                        # a server dies mid-flight and a second one tak
 
 The demo runs in one process with an in-memory store. It shows activity bodies running more often than their effects are applied: **an activity can run more than once**. Pass the activity context's `idempotencyKey()` to whatever performs the side effect.
 
+## Quick start (Docker Compose)
+
+For macOS, Windows or Linux with Docker (Compose v2):
+
+```sh
+docker compose up --build -d
+curl http://127.0.0.1:9464/metrics      # PowerShell: curl.exe
+docker compose logs lazarus
+docker compose down                     # add -v to delete the database too
+```
+
+This starts PostgreSQL 16 and a server on `127.0.0.1:7233`. It runs no workers, so connect your own. **The server here is plaintext and unauthenticated**, which is why both ports are published on loopback only.
+
 ## Running a server
 
 ```sh
@@ -96,6 +109,36 @@ The simulator drives the engine with its own in-process driver. It does **not** 
 
 CI (`.github/workflows/ci.yml`) runs the suite with both the Makefile build and Maven (`mvn -B verify`).
 
+## Benchmarks
+
+`cli/Benchmark.java` starts a gRPC server, workflow and activity workers, and a client in one process, talking over loopback. Each workflow runs a chain of activities that echo their input. The load is closed-loop: `--concurrency` client threads each start a workflow, wait for it, then start the next.
+
+| Mode | What it exercises | What it leaves out |
+|---|---|---|
+| `memory` (default) | gRPC, the server, replay, the task queue | Database I/O and durability |
+| `postgres` | All of the above, with `PostgresStore` | A real network between client, server and database |
+
+```sh
+make bench
+make bench ARGS="--mode=postgres --migrate --pg-url='jdbc:postgresql://127.0.0.1:5432/lazarus_bench?user=lazarus&password=lazarus'"
+```
+
+Flags: `--workflows=200`, `--warmup=20` (not measured), `--concurrency=8`, `--activities=2`, `--timeout=60` (seconds per workflow). The exit code is non-zero if any workflow fails.
+
+**Use a database of its own for `postgres` mode** (`su postgres -c "createdb -O lazarus lazarus_bench"` after the setup script). The benchmark takes over the shard like any new server, so it would fence off a server already using that database, and it leaves its workflow history behind.
+
+Latency runs from the start call until the client sees the workflow completed. The client checks every 5 ms and the server's long poll checks an empty queue every 10 ms, so these figures include that waiting and are not a measure of raw engine speed.
+
+### Results
+
+| Mode | Workflows | Concurrency | Activities/workflow | Elapsed (s) | Workflows/sec | Activities/sec | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| memory | 200 | 8 | 2 | 2.93 | 68.3 | 136.6 | 119.9 | 170.2 | 181.0 | 195.0 |
+| postgres | 200 | 8 | 2 | 7.89 | 25.4 | 50.7 | 272.6 | 540.9 | 778.0 | 788.3 |
+
+Test environment: GitHub Codespaces (2 vCPU, Linux amd64), Eclipse Temurin Java 21.0.13.1 & PostgreSQL 16 (Docker Compose), 2027-01-02.
+
+
 ## Network timeouts
 
 Database: 10 s to connect and 30 s for a reply (override with `connectTimeout` and `socketTimeout` in the URL). A session idle in a transaction for 10 s is ended, so a cut-off server cannot keep the shard locked. Client: 30 s per call, and a silent connection is dropped by keepalive.
@@ -115,3 +158,7 @@ Database: 10 s to connect and 30 s for a reply (override with `connectTimeout` a
 ## Build notes
 
 The `Makefile` builds against Ubuntu 24.04 distribution jars for fast, offline-friendly local runs; `pom.xml` provides a standard Maven build aligned to those same dependency versions. Check pinned dependency versions for security advisories before deploying.
+
+## License
+
+[MIT](LICENSE)
