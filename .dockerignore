@@ -1,0 +1,13 @@
+.git
+.github
+.devcontainer
+build
+target
+*.pem
+*.key
+token
+*.token
+.env
+*.zip
+*.tar
+*.tar.gz

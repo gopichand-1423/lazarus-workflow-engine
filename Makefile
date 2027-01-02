@@ -18,7 +18,7 @@ JUNIT := $(J)/junit-platform-console-standalone.jar
 CP := build/classes:$(subst $(eval) ,:,$(GRPC) $(NETTY) $(MISC) $(JSON) $(PG))
 TCP := build/test-classes:$(CP):$(JUNIT)
 
-.PHONY: all proto compile compile-tests test test-one clean sim verify simrun demo server
+.PHONY: all proto compile compile-tests test test-one clean sim verify simrun demo server bench
 all: compile
 
 proto:
@@ -58,6 +58,11 @@ demo: compile
 # Run the server (quote the URL, it contains '&'): make server ARGS="--port=7233 --pg-url='jdbc:postgresql://...'"
 server: compile
 	@java -cp "$(CP)" dev.lazarus.cli.ServerMain $(ARGS)
+
+# Throughput and latency, end to end over gRPC. In-memory by default; for PostgreSQL (a database of its own):
+# make bench ARGS="--mode=postgres --migrate --pg-url='jdbc:postgresql://...'"
+bench: compile
+	@java -cp "$(CP)" dev.lazarus.cli.Benchmark $(ARGS)
 
 clean:
 	rm -rf build
