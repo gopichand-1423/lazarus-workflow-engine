@@ -87,7 +87,7 @@ The network fault tests also need Toxiproxy, and are skipped without it:
 
 ```sh
 sh scripts/toxiproxy.sh &        # downloads a pinned release on first use
-LAZARUS_TOXIPROXY_URL=[http://127.0.0.1:8474](http://127.0.0.1:8474) make test
+LAZARUS_TOXIPROXY_URL=http://127.0.0.1:8474 make test
 ```
 
 **The tests drop the Lazarus tables in that database.** Never point `LAZARUS_PG_URL` at data you want.
